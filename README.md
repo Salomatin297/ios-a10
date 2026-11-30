@@ -135,6 +135,7 @@ CI checks a marker for every A10 patch, including the SGIR fix, so a patch that 
 | `tools/mkadt-a10.py` | Generates the A10 Apple Device Tree |
 | `tools/mkpayload.py` | Packs kernel + ADT + boot arguments into the shim payload |
 | `tools/verify_a10_patches.py` | Replays the CI patch sequence locally and fails on any skipped patch |
+| `docs/QEMU_A10.md` | A10 QEMU runner, full-RAM host commit check, QEMU 2-core ADT |
 | `shim/` | ios-sweet's original shim sources (the A10 shim is a separate local bring-up tree) |
 | `NOTES.md` | Active engineering handoff: probe results, addresses, next actions |
 

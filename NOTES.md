@@ -2,6 +2,58 @@
 
 ## >>> A10 PORT (Samsung Galaxy A10, SM-A105F) - active work 2026-11-13 <<<
 
+### >>> UPDATE 2026-11-30: 2-core offline prep, full-RAM build guard, QEMU host commit <<<
+
+**0168 is compiled (CI `46043627792`, success) but not yet executed in QEMU.**
+The artifact is `kernel.development.sweet` 16,740,320 bytes, sha256
+`27D2...9455E`. The QEMU payload builds and `tools/check_payload.py` passes
+(`phys=0x80000000`, `mem=0x68F00000`, `sweet_mem4g=1`).
+
+The remaining blocker is the host, not XNU. `tools/qemu-a10.py` needs a
+3 GiB guest because QEMU virt RAM starts at 0x40000000 and the A10 window
+ends at 0xEC465000 (framebuffer). On the current 7.1 GiB Windows host only
+~1.1 GiB commit is free, so QEMU exits with
+`cannot set up guest memory 'mach-virt.ram': Invalid argument` before
+executing a single guest instruction. `-m 1G/2G` deliberately is not a
+substitute: it does not cover the A10 window and would not test the 16K
+mixed-page path. Do not shrink `mem_size`.
+
+The runner now:
+
+* passes `-accel tcg,tb-size=128` instead of QEMU's 888 MiB JIT default;
+* preflights Windows commit via `GetPerformanceInfo()` and exits 4 with a
+  clear message when guest+JIT cannot fit (`--force-low-mem` overrides);
+* rejects `--smp N` when the payload ADT has fewer than N CPU nodes.
+
+**Two 2-core payloads were prepared offline, for different boot cores:**
+
+* `work/a10-2core-0168.bin` - device ADT `work/a10-fullram-4cpu.adt`
+  (ADT size 0x32b4), A10 MPIDRs `0x100,0x0,0x1,0x101`; `cpus=2`,
+  `sweet_mem4g=1`. Header verified.
+* `work/qemu-a10-2core-0168.bin` - QEMU ADT
+  `work/qemu-a10-fullram-2cpu.adt` (ADT size 0x200c), QEMU MPIDRs `0x0,0x1`
+  and 62.5 MHz timebase; `cpus=2`, `sweet_mem4g=1`. Header verified.
+
+QEMU must use the second payload: QEMU's boot vCPU is MPIDR 0x0, not the
+A10 boot core 0x100.
+
+**Full-RAM build guard.** `tools/check_adt.py` rejects any ADT whose
+`dram-base`/`dram-size` are not 0x80000000/0x68F00000, whose first CPUs
+are not the legal 2/4-core order, or whose panic/FB windows moved.
+`tools/build_a10_xnu.ps1` now defaults to `work/a10-fullram-4cpu.adt`,
+requires `sweet_mem4g=1`, allows only `cpus=1,2,4`, and has `-CheckOnly`.
+The old `dist/a10.adt` (0xC4000000/0x24F00000) is rejected; this is the
+probe95 mistake.
+
+**QEMU ADT generation:** `tools/mkadt-a10.py ... --qemu --qemu-cpus N`
+emits MPIDRs 0..N-1 for QEMU virt and keeps the 62.5 MHz timebase. The
+device path is unchanged.
+
+Still pending: 0168 short/long QEMU runs (need a host with >=3.2 GiB free
+commit), `write_pte_fast`-free repeats, kmem `free0/claims/free`, IOKit,
+2-core QEMU execution, 4-core retry, hardware flash. No Apple artifacts,
+private dumps, serials/MAC/IMEI or stock images are committed.
+
 ### >>> UPDATE 2026-11-27: 0168 commpage text alignment (write_pte_fast mixed-page panic) <<<
 
 **QEMU caught a real boot panic on the full-RAM 0166 kernel.** On a short

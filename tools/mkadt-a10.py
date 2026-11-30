@@ -5,7 +5,7 @@ Port of mkadt-a30s.py to the Samsung Galaxy A10 (SM-A105F, Exynos 7884B).
 Every MMIO address comes from the A10 live FDT / stock dmesg in dist/A10.
 
 Usage:
-  mkadt-a10.py OUT.adt [--dump] [--qemu] [--boot-core 0x100]
+  mkadt-a10.py OUT.adt [--dump] [--qemu [--qemu-cpus N]] [--boot-core 0x100]
 
 --qemu switches the boot-core reg to 0 for the QEMU virt board: there the
 single TCG vCPU reports Aff1=0/Aff0=0 (mask MPIDR_AFF1|MPIDR_AFF0 in
@@ -82,6 +82,10 @@ DWMMC0_IRQ = 178
 # Synthetic ECID, NOT the phone's: 'A10' header word, fixed tail.
 A10_ECID = 0x4131303000000001
 TIMEBASE = 26000000		# CNTFRQ at boot, FDT clock-frequency 0x18cba80
+# QEMU virt wires the generic timer to 62.5 MHz (0x3B9ACA0).  The guest
+# programs CNTFRQ from the DT, so --qemu must advertise that value or every
+# timer deadline is off by 2.4x.
+TIMEBASE_QEMU = 62500000
 VTIMER_INTID = 27		# FDT timer: type1 PPI 11 (virtual) -> INTID 27
 # Masked MPIDR (Aff1<<8 | Aff0) of the boot core.  The A10 FDT puts the two
 # Cortex-A73s in cluster 0 (cpu@0/1) and the six A53s in clusters 1-2
@@ -144,9 +148,15 @@ def build():
     boot_core = arg_value('--boot-core')
     boot_core = int(boot_core, 0) if boot_core else BOOT_CORE_PHYS_ID
     panic_base = PHYS_BASE + MEM_SIZE
+    timebase = TIMEBASE_QEMU if qemu else TIMEBASE
     gicc, gicd = (GICC_QEMU, GICD_QEMU) if qemu else (GICC, GICD)
+    qemu_cpus = int(arg_value('--qemu-cpus') or 1)
     if qemu:
         boot_core = 0
+        if qemu_cpus < 1 or qemu_cpus > 8:
+            raise SystemExit('--qemu-cpus must be 1..8')
+    elif qemu_cpus != 1:
+        raise SystemExit('--qemu-cpus is only valid with --qemu')
     gicc_rel, gicd_rel = gicc - SOC_BASE, gicd - SOC_BASE
 
     seed = os.urandom(64)
@@ -195,7 +205,10 @@ def build():
         raise SystemExit('A10_CLUSTER_TYPE must be amp or smp')
 
     if qemu:
-        cpu_list = [(boot_core, 'arm,cortex-a53')]
+        # QEMU virt vCPUs report Aff1=0/Aff0=N-1 on this TCG build.  The
+        # boot core must stay logical 0; cpus=N in the payload then selects
+        # the first N nodes.  Do not feed the A10 MPIDR table to QEMU.
+        cpu_list = [(i, 'arm,cortex-a53') for i in range(qemu_cpus)]
     else:
         a10_cpus = [
             (0x100, 'arm,cortex-a53'),
@@ -243,12 +256,12 @@ def build():
             ('l2-cache-id', u32(0 if compat == 'arm,cortex-a53' else 1)),
             ('l3-cache-id', u32(0)),
             ('state', cstr('running' if i == 0 else 'stopped')),
-            ('timebase-frequency', u32(TIMEBASE)),
+            ('timebase-frequency', u32(timebase)),
             ('clock-frequency', u32(1600000000)),
             ('bus-frequency', u32(100000000)),
             ('memory-frequency', u32(1600000000)),
-            ('peripheral-frequency', u32(TIMEBASE)),
-            ('fixed-frequency', u32(TIMEBASE)),
+            ('peripheral-frequency', u32(timebase)),
+            ('fixed-frequency', u32(timebase)),
         ]) for i, (phys, compat) in enumerate(cpu_list)
     ])
 
