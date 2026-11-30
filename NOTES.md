@@ -2,28 +2,53 @@
 
 ## >>> A10 PORT (Samsung Galaxy A10, SM-A105F) - active work 2026-11-13 <<<
 
-### >>> UPDATE 2026-11-30: 2-core offline prep, full-RAM build guard, QEMU host commit <<<
+### >>> UPDATE 2026-11-30: 0168 passes QEMU 1/2/4-core; panic/sweetlog dumps <<<
 
-**0168 is compiled (CI `46043627792`, success) but not yet executed in QEMU.**
+**0168 is compiled (CI `46043627792`, success) and now executed in QEMU.**
 The artifact is `kernel.development.sweet` 16,740,320 bytes, sha256
-`27D2...9455E`. The QEMU payload builds and `tools/check_payload.py` passes
-(`phys=0x80000000`, `mem=0x68F00000`, `sweet_mem4g=1`).
+`27D27B8365C65D6FDA2CA6749C42C1A4E2FEBC9BAC9EE7D9B803AAB23DF9455E`.
+The 1-core full-RAM payload `work/qemu-a10-payload-0168.bin` is 16,732,352
+bytes and passes `tools/check_payload.py` (`phys=0x80000000`,
+`mem=0x68F00000`, `sweet_mem4g=1`).
 
-The remaining blocker is the host, not XNU. `tools/qemu-a10.py` needs a
-3 GiB guest because QEMU virt RAM starts at 0x40000000 and the A10 window
-ends at 0xEC465000 (framebuffer). On the current 7.1 GiB Windows host only
-~1.1 GiB commit is free, so QEMU exits with
-`cannot set up guest memory 'mach-virt.ram': Invalid argument` before
-executing a single guest instruction. `-m 1G/2G` deliberately is not a
-substitute: it does not cover the A10 window and would not test the 16K
-mixed-page path. Do not shrink `mem_size`.
+The old host blocker was QEMU's default RAM backend, not XNU. The runner
+now supports `--share-ram` (`memory-backend-ram,share=on,prealloc=off` +
+`-numa node,memdev=ram`), `--ram-mb 2757` (the exact minimum covering
+`0x40000000-0xEC465000`), `--tb-size 8`, and `--force-low-mem`. A 3 GiB
+guest needs ~2.70 GiB host commit with a 2757M guest + 8M JIT. On this
+Windows host a run immediately after a previous one can still fail with
+`Could not allocate ...` / `cannot set up guest memory 'virt.flash0'`;
+wait 15-20 s and retry. That is host commit/pagefile release lag, not a
+kernel verdict.
 
-The runner now:
+**QEMU results (0168, no panic in all runs):**
 
-* passes `-accel tcg,tb-size=128` instead of QEMU's 888 MiB JIT default;
-* preflights Windows commit via `GetPerformanceInfo()` and exits 4 with a
-  clear message when guest+JIT cannot fit (`--force-low-mem` overrides);
-* rejects `--smp N` when the payload ADT has fewer than N CPU nodes.
+| run | CPUs | time | ADT seed | kmem `free0` / `free` |
+| --- | --- | --- | --- | --- |
+| 1-core | 1 | 3 s | original | `b85dfc000` / `302364000` |
+| 2-core | 2 | 8 s | original | `b69dfc000` / `2e6364000` |
+| 2-core | 2 | 3 s | fresh seed1 (3G) | `b5bdfc000` / `2d8364000` |
+| 2-core | 2 | 3 s | fresh seed2 (2757M) | `b6bdfc000` / `2e8364000` |
+| 4-core | 4 | 5 s | fresh seed3 (2757M) | `b69dfc000` / `2e6364000` |
+| 2-core final audit | 2 | 3 s | original (2757M) | `b55dfc000` / `2d2364000` |
+
+`kmem claims=883a98000` and `placed=free0` in every run; the `free0`
+variation is the random ADT seed, not a leak. 1/2/4 cores all published
+(`cpuN published (N/N)`), `max_cpus` followed the payload, and no
+`write_pte_fast`, waitq or turnstile message appeared. The 4-core QEMU
+pass does **not** reproduce probe70's hardware waitq/turnstile corruption;
+timing and interrupt load differ, so the 4-core hardware retry stays
+deferred.
+
+**Runner output.** `paniclog.bin` is the 1 MiB embedded buffer at
+`0xE8F00000`; on a clean boot it is all zero (normal `kprintf` goes to the
+4 MiB `sweet_log_ring`, not `debug_putc`). `paniclog.txt` only carries a
+panic (FUNK header) or other debug text. With `--kernel` the runner also
+resolves `_sweet_log_ring`/`_sweet_log_total` from the Mach-O, dumps the
+ring by physical address, and writes `sweetlog.txt` - that is the full
+boot log (`Darwin Kernel`, kmem, CPU publish, SweetFB). Short dumps are
+rejected; a missing `Darwin Kernel` banner is flagged. A short
+framebuffer dump is `dump_failed` (exit 1), not a blank screen.
 
 **Two 2-core payloads were prepared offline, for different boot cores:**
 
@@ -35,7 +60,8 @@ The runner now:
   and 62.5 MHz timebase; `cpus=2`, `sweet_mem4g=1`. Header verified.
 
 QEMU must use the second payload: QEMU's boot vCPU is MPIDR 0x0, not the
-A10 boot core 0x100.
+A10 boot core 0x100. Fresh seeds are generated with `os.urandom(64)` by
+`mkadt-a10.py`; do not reuse a seed across a boot comparison.
 
 **Full-RAM build guard.** `tools/check_adt.py` rejects any ADT whose
 `dram-base`/`dram-size` are not 0x80000000/0x68F00000, whose first CPUs
@@ -49,10 +75,10 @@ probe95 mistake.
 emits MPIDRs 0..N-1 for QEMU virt and keeps the 62.5 MHz timebase. The
 device path is unchanged.
 
-Still pending: 0168 short/long QEMU runs (need a host with >=3.2 GiB free
-commit), `write_pte_fast`-free repeats, kmem `free0/claims/free`, IOKit,
-2-core QEMU execution, 4-core retry, hardware flash. No Apple artifacts,
-private dumps, serials/MAC/IMEI or stock images are committed.
+Still pending: 2-core hardware boot with `work/a10-2core-0168.bin`
+(before any 4-core attempt), longer QEMU runs across fresh seeds, the
+deferred 4-core hardware retry, and the HSI2C touch driver. No Apple
+artifacts, private dumps, serials/MAC/IMEI or stock images are committed.
 
 ### >>> UPDATE 2026-11-27: 0168 commpage text alignment (write_pte_fast mixed-page panic) <<<
 

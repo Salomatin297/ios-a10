@@ -111,20 +111,20 @@ CI checks a marker for every A10 patch, including the SGIR fix, so a patch that 
 | --- | --- | --- |
 | SoC | Qualcomm SM7150, 8 cores | Exynos 7884B, 2× A73 + 6× A53 |
 | Interrupts | GICv3 | GIC-400, GICv2 |
-| Page size | 16K | 4K |
-| CPU baseline | 6× A55 via PSCI | 1 boot CPU; secondary `CPU_ON` not acknowledged |
+| Page size | 16K | 4K hardware PTEs; 16K kernel VM pages when `memSize > 1 GiB` (mixed `PAGE_RATIO=4`) |
+| CPU baseline | 6× A55 via PSCI | 4 exposed CPUs (2× A73 + 2× A53); boot MPIDR `0x100`; 2/4-core QEMU passed, 2-core hardware pending |
 | Boot | `fastboot boot`, nothing flashed | microSD/TWRP ZIP writes the `boot` partition |
 | Display | 1080×2400 panel presented as 1125×2436 | 720×1600 panel, kernel framebuffer console |
 | Storage | UFS driver | DW-MMC eMMC driver |
-| Status | iOS home screen | XNU console / IOKit; no userland yet |
+| Status | iOS home screen | XNU console / IOKit; 1/2/4-core QEMU; no userland yet |
 
 ## Key hardware facts
 
 - Boot CPU: the first Cortex-A53 of cluster 1, MPIDR `0x100` (not `0x0`).
-- PSCI v0.1 through `smc`; `CPU_ON = 0xC4000003`. The firmware accepts it but does not start secondaries for our payload.
+- PSCI v0.1 through `smc`; `CPU_ON = 0xC4000003`. Patch `0065` starts the secondaries; 2-core hardware is still pending and the 4-core retry is deferred.
 - GICv2 `GICD_SGIR`: SGI INTID `[3:0]`, `CPUTargetList` `[23:16]`, `TargetListFilter` `[25:24]`; `0b10` targets the requesting CPU interface.
-- Kernel window: `0xC4000000..0xE8F00000`; panic log at `0xE8F00000`.
-- Current boot arguments: `debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1`.
+- Full-RAM window: DRAM base `0x80000000`, `memSize=0x68F00000` (1679 MiB); panic log at `0xE8F00000`, framebuffer at `0xEC000000`.
+- Current device boot arguments: `debug=0xc serial=3 cpus=2 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1 sweet_mem4g=1 nointr_consio=1`.
 
 ## Repository layout
 
@@ -135,7 +135,7 @@ CI checks a marker for every A10 patch, including the SGIR fix, so a patch that 
 | `tools/mkadt-a10.py` | Generates the A10 Apple Device Tree |
 | `tools/mkpayload.py` | Packs kernel + ADT + boot arguments into the shim payload |
 | `tools/verify_a10_patches.py` | Replays the CI patch sequence locally and fails on any skipped patch |
-| `docs/QEMU_A10.md` | A10 QEMU runner, full-RAM host commit check, QEMU 2-core ADT |
+| `docs/QEMU_A10.md` | A10 QEMU runner: full-RAM host commit check, 1/2/4-core QEMU ADT, panic/sweetlog dumps |
 | `shim/` | ios-sweet's original shim sources (the A10 shim is a separate local bring-up tree) |
 | `NOTES.md` | Active engineering handoff: probe results, addresses, next actions |
 

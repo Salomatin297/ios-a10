@@ -22,6 +22,9 @@ After N seconds (or when the guest stops) it writes into OUTDIR:
   regs.txt   QEMU's view of CPU state
   qemu.log   exceptions with ESR/FAR/ELR (-d int,guest_errors,unimp)
   serial.txt the (usually empty) PL011 output
+  paniclog.bin  the 1 MiB embedded panic/debug log at 0xE8F00000
+  paniclog.txt  its text; empty on a clean boot, panic text after a panic
+  sweetlog.txt  the in-kernel 4 MiB console ring (with --kernel)
 
 With --kernel KERNEL (the matching unstripped Mach-O), also decode the
 framebuffer using its _iso_font into fb.txt and write result.json.
@@ -37,6 +40,7 @@ except ImportError:
 
 FB_BASE, FB_W, FB_H = 0xec000000, 720, 1600
 FB_STRIDE = FB_W * 4
+PRAM_BASE, PRAM_SIZE = 0xe8f00000, 0x100000
 PAGE = 0x4000
 STUB_PA = 0x40200000	# above the dtb QEMU places at RAM base
 BOOT_LINE_LENGTH = 608
@@ -276,12 +280,86 @@ def qmp(port, *cmds, pmemsave=None):
         if 'error' in r:
             print(f'qmp {c!r}: {r["error"]}', file=sys.stderr)
         out.append(r.get('return', ''))
+    saves = []
     if pmemsave:
-        r = call('pmemsave', val=pmemsave[0], size=pmemsave[1], filename=pmemsave[2])
+        saves = pmemsave if isinstance(pmemsave, list) else [pmemsave]
+    for val, size, filename in saves:
+        r = call('pmemsave', val=val, size=size, filename=filename)
         if 'error' in r:
-            print(f'qmp pmemsave: {r["error"]}', file=sys.stderr)
+            print(f'qmp pmemsave {filename}: {r["error"]}', file=sys.stderr)
     s.close()
     return out
+
+
+# struct embedded_panic_header: 4+4+4+8+6*4+8+32+32+37+8, __packed.
+PANIC_HEADER_SIZE = 161
+PANIC_MAGIC = 0x46554E4B	# 'FUNK'
+PANIC_LOG_OFFSET = 20
+PANIC_OTHER_OFFSET = 36
+
+
+def extract_paniclog(bin_path, txt_path):
+    """Turn the embedded panic buffer into text.
+
+    On a clean boot the header stays zero: pe_init bzeroes the region and
+    debug_log_init starts the panic buffer right after the header, but normal
+    kprintf output goes to the console ring (sweetlog), not here.  After a
+    panic the header carries FUNK plus explicit panic/other log offsets.
+    """
+    data = open(bin_path, 'rb').read()
+    if len(data) < PANIC_HEADER_SIZE:
+        return None
+    magic, = struct.unpack_from('<I', data, 0)
+    if magic == PANIC_MAGIC:
+        off, ln = struct.unpack_from('<II', data, PANIC_LOG_OFFSET)
+        ooff, oln = struct.unpack_from('<II', data, PANIC_OTHER_OFFSET)
+        chunks = []
+        if 0 < ln and off + ln <= len(data):
+            chunks.append(data[off:off + ln])
+        if 0 < oln and ooff + oln <= len(data):
+            chunks.append(data[ooff:ooff + oln])
+        text = b'\n'.join(chunks) if chunks else data[PANIC_HEADER_SIZE:]
+    else:
+        text = data[PANIC_HEADER_SIZE:]
+    text = text.rstrip(b'\0')
+    txt = text.decode('latin1').replace('\r\n', '\n')
+    open(txt_path, 'w', encoding='latin1', newline='\n').write(txt)
+    return txt
+
+
+SWEETLOG_SIZE = 4 << 20
+
+
+def extract_sweetlog(bin_path, pos_path, txt_path):
+    """Reconstruct bsd/dev/sweet_ufs.c's 4 MiB console ring.
+
+    The ring is indexed by a monotonic byte counter (sweet_log_total), so
+    the valid text is [total % size, ...) when total exceeds the ring.
+    A short pmemsave means the ring PA was not backed by guest RAM and the
+    text would be nonsense, so reject it instead of reporting a partial log.
+    """
+    data = open(bin_path, 'rb').read()
+    if len(data) != SWEETLOG_SIZE:
+        print(f'sweetlog: short dump {len(data)} != {SWEETLOG_SIZE}',
+              file=sys.stderr)
+        return None
+    total = 0
+    if os.path.exists(pos_path):
+        raw = open(pos_path, 'rb').read(8)
+        if len(raw) == 8:
+            total, = struct.unpack('<Q', raw)
+    if total == 0 or total > (1 << 40):
+        # Counter not initialized (or nonsense): fall back to the raw ring,
+        # which still shows recent text after the leading zeros.
+        text = data.rstrip(b'\0')
+    elif total <= len(data):
+        text = data[:total]
+    else:
+        start = total % len(data)
+        text = data[start:] + data[:start]
+    txt = text.decode('latin1').replace('\r\n', '\n')
+    open(txt_path, 'w', encoding='latin1', newline='\n').write(txt)
+    return txt
 
 
 def stream_serial_file(serial_path, file_pos, out_stream=sys.stdout):
@@ -325,6 +403,14 @@ def main():
     ap.add_argument('--tb-size', type=int, default=128,
                     help='TCG JIT buffer in MiB (default 128; QEMU\'s 888 MiB '
                          'default can exhaust host commit)')
+    ap.add_argument('--share-ram', action='store_true',
+                    help='use a share=on memory-backend-ram via -numa; on '
+                         'Windows this can fit a larger guest when the default '
+                         'anonymous RAM backend cannot be committed')
+    ap.add_argument('--ram-mb', type=int,
+                    help='override QEMU -m in MiB; the default rounds the '
+                         'A10 window + framebuffer up to whole GiB, but the '
+                         'minimum 2757M is enough and leaves more host commit')
     ap.add_argument('--force-low-mem', action='store_true',
                     help='run even when the host commit check says it will fail')
     ap.add_argument('--kernel')
@@ -369,17 +455,22 @@ def main():
 
     phys_base, img, ba_pa, entry_pa = build_image(payload)
 
-    # Cover kernel, panic log and framebuffer; 3 GiB is enough for the A10.
+    # Cover kernel, panic log and framebuffer; the A10 window ends at
+    # 0xEC465000, i.e. 2757 MiB above QEMU virt's 0x40000000 RAM base.
     end = max(phys_base + struct.unpack_from('<Q', payload, 0x40)[0],
               FB_BASE + FB_STRIDE * FB_H)
-    ram_gib = max(3, -(-(end - 0x40000000) // (1 << 30)))
+    need_mib = -(-(end - 0x40000000) // (1 << 20))
+    ram_mib = a.ram_mb if a.ram_mb else max(3072, need_mib)
+    if ram_mib < need_mib:
+        ap.error(f'--ram-mb {ram_mib} does not cover the A10 window '
+                 f'(need {need_mib} MiB)')
 
-    need = ram_gib * (1 << 30) + a.tb_size * (1 << 20)
+    need = ram_mib * (1 << 20) + a.tb_size * (1 << 20)
     avail = host_commit_available()
     if avail is not None:
         print(f'host commit: {avail / (1 << 30):.2f} GiB available, '
               f'need ~{need / (1 << 30):.2f} GiB '
-              f'(guest {ram_gib}G + JIT {a.tb_size}M)', file=sys.stderr)
+              f'(guest {ram_mib}M + JIT {a.tb_size}M)', file=sys.stderr)
         if avail < need + (64 << 20) and not a.force_low_mem:
             print('[!] not enough host commit for full-RAM QEMU.  Free RAM or '
                   'enlarge the pagefile; do not shrink mem_size.', file=sys.stderr)
@@ -391,10 +482,39 @@ def main():
     print(f'phys_base={phys_base:#x} boot_args={ba_pa:#x} entry={entry_pa:#x} '
           f'image={len(img):#x}', file=sys.stderr)
 
+    saves = [
+        (FB_BASE, FB_STRIDE * FB_H, f'{out}/fb.raw'),
+        (PRAM_BASE, PRAM_SIZE, f'{out}/paniclog.bin'),
+    ]
+    have_sweetlog = False
+    if a.kernel:
+        # The in-kernel console ring is static BSS; its PA is the symbol VA
+        # minus the kernel's fixed virt/phys offset (the payload has no slide).
+        try:
+            virt_base, = struct.unpack_from('<Q', payload, 0x10)
+            ring_va = macho_symbol(a.kernel, '_sweet_log_ring')
+            total_va = macho_symbol(a.kernel, '_sweet_log_total')
+            saves.append((phys_base + ring_va - virt_base, SWEETLOG_SIZE,
+                          f'{out}/sweetlog.bin'))
+            saves.append((phys_base + total_va - virt_base, 8,
+                          f'{out}/sweetlog.pos'))
+            have_sweetlog = True
+        except (Exception, SystemExit) as e:
+            print(f'sweetlog dump unavailable: {e}', file=sys.stderr)
+
     port = free_port()
     cmd = [qemu, '-M', 'virt,gic-version=2', '-cpu', a.cpu, '-smp', str(a.smp),
            '-accel', f'tcg,tb-size={a.tb_size}',
-           '-m', f'{ram_gib}G', '-nographic',
+           '-m', f'{ram_mib}M']
+    if a.share_ram:
+        # QEMU's default anonymous RAM backend can fail to commit on a
+        # loaded Windows host even when a file-backed/shared mapping would
+        # fit.  This keeps the guest size unchanged; it only changes how
+        # QEMU asks the host for the pages.
+        cmd += ['-object', f'memory-backend-ram,id=ram,size={ram_mib}M,'
+                           f'share=on,prealloc=off',
+                '-numa', 'node,memdev=ram']
+    cmd += ['-nographic',
            '-serial', f'file:{out}/serial.txt',
            '-qmp', f'tcp:127.0.0.1:{port},server=on,wait=off',
            '-d', 'int,guest_errors,unimp', '-D', f'{out}/qemu.log', '-no-reboot',
@@ -425,18 +545,42 @@ def main():
         result = {'status': 'qemu_exited', 'qemu_returncode': p.returncode}
         if p.poll() is None:
             _, regs, *extra = qmp(port, 'stop', 'info registers', *a.hmp,
-                                  pmemsave=(FB_BASE, FB_STRIDE * FB_H, f'{out}/fb.raw'))
+                                  pmemsave=saves)
             open(f'{out}/regs.txt', 'w').write(
                 regs + ''.join(f'\n(qemu) {c}\n{r}' for c, r in zip(a.hmp, extra)))
             p.kill()
             p.wait()
+            logtxt = extract_paniclog(f'{out}/paniclog.bin',
+                                      f'{out}/paniclog.txt')
+            ringtxt = None
+            if have_sweetlog:
+                ringtxt = extract_sweetlog(f'{out}/sweetlog.bin',
+                                           f'{out}/sweetlog.pos',
+                                           f'{out}/sweetlog.txt')
             raw = open(f'{out}/fb.raw', 'rb').read()
-            write_png(f'{out}/fb.png', raw)
-            result = {'status': 'not_decoded'}
-            if font is not None:
-                screen, unknown = decode_screen(raw, font)
-                open(f'{out}/fb.txt', 'w').write(screen)
-                result = screen_result(screen, unknown)
+            expected_fb = FB_STRIDE * FB_H
+            if len(raw) != expected_fb:
+                result = {'status': 'dump_failed',
+                          'dump_error': f'fb.raw {len(raw)} != {expected_fb}'}
+                print(f'[!] short framebuffer dump: {len(raw)} != {expected_fb}',
+                      file=sys.stderr)
+            else:
+                write_png(f'{out}/fb.png', raw)
+                result = {'status': 'not_decoded'}
+                if font is not None:
+                    screen, unknown = decode_screen(raw, font)
+                    open(f'{out}/fb.txt', 'w').write(screen)
+                    result = screen_result(screen, unknown)
+            if logtxt is not None:
+                result['paniclog_lines'] = len(logtxt.splitlines())
+            if ringtxt is not None:
+                result['sweetlog_lines'] = len(ringtxt.splitlines())
+                if 'Darwin Kernel' not in ringtxt:
+                    print('sweetlog: kernel banner missing; check the ring PA',
+                          file=sys.stderr)
+                    result['sweetlog_banner'] = False
+            elif have_sweetlog:
+                result['sweetlog_error'] = True
             os.unlink(f'{out}/fb.raw')
         else:
             print(f'qemu exited early: {p.returncode}', file=sys.stderr)
@@ -444,11 +588,14 @@ def main():
         open(f'{out}/result.json', 'w').write(json.dumps(result, indent=2) + '\n')
         print(json.dumps(result), file=sys.stderr)
         print(f'{out}/fb.png  {out}/regs.txt  {out}/qemu.log', file=sys.stderr)
+        print(f'{out}/paniclog.txt  {out}/sweetlog.txt', file=sys.stderr)
         if a.fail_on_panic and result['status'] == 'panic':
             return 2
         if a.fail_on_panic and result['status'] in ('incomplete_decode', 'blank_screen'):
             return 3
         if result['status'] == 'qemu_exited':
+            return 1
+        if result['status'] == 'dump_failed':
             return 1
         return 0
     except KeyboardInterrupt:

@@ -1,7 +1,7 @@
 # A10 (Galaxy A10 / SM-A105F) QEMU runner
 
 `tools/qemu-a10.py` boots an A10 `SWEETXNU` payload on QEMU's `virt`
-board with GICv2, 16K kernel pages, the A10 framebuffer geometry and the
+board with GICv2, 16K kernel VM pages, the A10 framebuffer geometry and the
 `SWHOLES1` reservation list. It is an offline smoke test; it is not a
 substitute for the phone.
 
@@ -17,16 +17,19 @@ The A10 payload uses:
 | framebuffer | `0xEC000000` + `720*1600*4` |
 | highest touched address | `0xEC465000` |
 
-QEMU `virt` RAM starts at `0x40000000`, so the full A10 window needs
-`-m 3G`. The runner computes this from the payload; do **not** replace it
-with `-m 1G`/`-m 2G` just to fit the host. A smaller guest does not cover
-the A10 window and does not exercise the 16K mixed-page path
-(`PAGE_SHIFT=14`, `ARM_PGSHIFT=12`, `PAGE_RATIO=4`).
+QEMU `virt` RAM starts at `0x40000000`, so the full A10 window needs a
+guest of at least **2757 MiB** above `0x40000000`. The runner computes that
+minimum and defaults to `3G`. Do **not** replace it with `-m 1G`/`-m 2G`
+just to fit the host. A smaller guest does not cover the A10 window and
+does not exercise the 16K mixed-page path (`PAGE_SHIFT=14`,
+`ARM_PGSHIFT=12`, `PAGE_RATIO=4`). Do not shrink `mem_size`.
+
+## Host commit and Windows workarounds
 
 On Windows, QEMU also allocates a TCG JIT buffer. The runner passes
-`-accel tcg,tb-size=128` (QEMU's default is 888 MiB) and checks the host
-commit charge before launching. If guest + JIT cannot fit it exits with
-status 4 and a clear message:
+`-accel tcg,tb-size=128` by default (QEMU's default is 888 MiB) and checks
+the host commit charge before launching. If guest + JIT cannot fit it exits
+with status 4 and a clear message:
 
 ```
 host commit: 1.09 GiB available, need ~3.12 GiB (guest 3G + JIT 128M)
@@ -35,6 +38,26 @@ host commit: 1.09 GiB available, need ~3.12 GiB (guest 3G + JIT 128M)
 
 Free host RAM or enlarge the pagefile. `--force-low-mem` tries anyway for
 diagnosis; a host-memory QEMU exit is not a kernel verdict.
+
+On a tight host use all of:
+
+```sh
+python3 tools/qemu-a10.py PAYLOAD OUTDIR --secs 5 --smp 2 \
+    --tb-size 8 --share-ram --ram-mb 2757 --force-low-mem \
+    --kernel xnu/out/kernel.development.sweet
+```
+
+- `--tb-size 8` shrinks the TCG JIT buffer.
+- `--share-ram` uses `memory-backend-ram,share=on,prealloc=off` plus
+  `-numa node,memdev=ram`; this can fit when the default anonymous backend
+  cannot be committed.
+- `--ram-mb 2757` is the exact minimum; it leaves more host commit than
+  `3G`. The runner rejects a value that does not cover the A10 window.
+
+If QEMU fails at startup with `Could not allocate ...` or
+`cannot set up guest memory 'virt.flash0'`, wait 15-20 s and retry. Windows
+releases the previous guest's committed pages with a lag; this is not a
+kernel result.
 
 ## QEMU ADT and payload
 
@@ -51,7 +74,59 @@ python3 tools/qemu-a10.py /tmp/payload-a10-qemu-2cpu.bin /tmp/qemu-a10-2cpu \
 ```
 
 `--smp N` must not exceed the number of CPU nodes in the payload ADT; the
-runner rejects that before starting QEMU.
+runner rejects that before starting QEMU. Generate a fresh ADT seed
+(`os.urandom(64)`) for each boot comparison.
+
+## Validated 0168 runs
+
+Kernel CI `46043627792` (`544c1a1`), sha256
+`27D27B8365C65D6FDA2CA6749C42C1A4E2FEBC9BAC9EE7D9B803AAB23DF9455E`.
+All runs below booted with no panic and no `write_pte_fast`/waitq/turnstile
+message:
+
+| run | CPUs | time | ADT | kmem `free0` / `free` |
+| --- | --- | --- | --- | --- |
+| 1-core | 1 | 3 s | original | `b85dfc000` / `302364000` |
+| 2-core | 2 | 8 s | original | `b69dfc000` / `2e6364000` |
+| 2-core | 2 | 3 s | fresh seed1, 3G | `b5bdfc000` / `2d8364000` |
+| 2-core | 2 | 3 s | fresh seed2, 2757M | `b6bdfc000` / `2e8364000` |
+| 4-core | 4 | 5 s | fresh seed3, 2757M | `b69dfc000` / `2e6364000` |
+| 2-core audit | 2 | 3 s | original, 2757M | `b55dfc000` / `2d2364000` |
+
+`kmem claims=883a98000` and `placed=free0` in every run; `free0` varies
+with the random ADT seed, not with a leak. CPUs published N/N and
+`max_cpus` followed the payload. The 4-core QEMU pass does **not** resolve
+probe70's hardware waitq/turnstile instability; timing and interrupt load
+differ, so the 4-core hardware retry stays deferred.
+
+## Output and exit codes
+
+The runner always writes `fb.png`, `fb.txt` (with `--kernel`), `regs.txt`,
+`qemu.log`, `paniclog.bin`, `paniclog.txt` and `result.json` into the
+output directory. With `--kernel` it also resolves `_sweet_log_ring` and
+`_sweet_log_total` from the Mach-O and writes `sweetlog.bin`,
+`sweetlog.pos` and `sweetlog.txt`.
+
+- `paniclog.bin` is the 1 MiB buffer at `0xE8F00000`. On a clean boot it is
+  all zero: normal `kprintf` output goes to the 4 MiB `sweet_log_ring`, not
+  to `debug_putc`. After a panic the `FUNK` header supplies the panic and
+  other-log offsets; `paniclog.txt` is empty on a clean boot.
+- `sweetlog.txt` is the reconstructed 4 MiB console ring: the full boot log
+  (`Darwin Kernel`, kmem, CPU publish, SweetFB). A short `pmemsave` is
+  rejected (`sweetlog_error`) and a missing `Darwin Kernel` banner sets
+  `sweetlog_banner: false`.
+- A short framebuffer dump becomes `status: dump_failed` and exit 1, not
+  `blank_screen`.
+- `result.json` adds `paniclog_lines`, `sweetlog_lines`, `sweetlog_banner`
+  and, on failure, `sweetlog_error` to the screen decode result.
+
+| code | meaning |
+| --- | --- |
+| 0 | run completed; no panic observed (not proof of boot) |
+| 1 | QEMU exited before the time limit, or a memory dump was short |
+| 2 | visible panic (`--fail-on-panic`) |
+| 3 | blank/undecodable framebuffer (`--fail-on-panic`) |
+| 4 | insufficient host commit for the full-RAM guest |
 
 ## Device ADT is different
 
@@ -70,17 +145,3 @@ python3 tools/check_adt.py work/a10-fullram-4cpu.adt
 
 The QEMU ADT (`0x0,0x1`) must not be flashed, and the device ADT must not
 be booted under QEMU: the boot-core MPIDR does not match.
-
-## Output and exit codes
-
-The runner writes `fb.png`, `fb.txt`, `regs.txt`, `qemu.log` and
-`result.json` into the output directory. With `--kernel` it decodes the
-early console with `_iso_font`.
-
-| code | meaning |
-| --- | --- |
-| 0 | run completed; no panic observed (not proof of boot) |
-| 1 | QEMU exited before the time limit |
-| 2 | visible panic (`--fail-on-panic`) |
-| 3 | blank/undecodable framebuffer (`--fail-on-panic`) |
-| 4 | insufficient host commit for the full-RAM guest |
