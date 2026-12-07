@@ -1,9 +1,9 @@
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 new file mode 100644
-index 0000000..5c10138
+index 0000000..e587498
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -0,0 +1,1319 @@
+@@ -0,0 +1,1345 @@
 +/*
 + * SweetMali for the A10 (Exynos 7884B): a kernel driver for the Mali-G71 MP2
 + * at 0x11500000, shaped after Linux panfrost (drivers/gpu/drm/panfrost) and
@@ -116,8 +116,19 @@ index 0000000..5c10138
 +
 +#define IRQ_RESET_COMPLETED     (1u << 8)
 +#define GPU_CMD_SOFT_RESET      1u
++#define GPU_CMD_HARD_RESET      2u
 +#define GPU_CMD_CLEAN_INV_CACHES 4u
 +#define IRQ_CLEAN_CACHES_DONE   (1u << 17)
++/*
++ * A reset clears these, so they go back after every reset (as Linux
++ * panfrost does on Bifrost).  COHERENCY_NONE says the GPU does not look
++ * into the CPU caches; the L2 limits are the outstanding external
++ * read/write counts [25:24]/[27:26], zero meaning no limit.
++ */
++#define COHERENCY_ENABLE        0x304
++#define COHERENCY_NONE          31u
++#define GPU_L2_MMU_CONFIG       0xf0c
++#define L2_MMU_LIMIT_EXTERNAL   (0xfu << 24)
 +
 +#define JS(n, r)                (0x1800 + (n) * 0x80 + (r))
 +#define JS_HEAD                 0x00
@@ -258,11 +269,26 @@ index 0000000..5c10138
 +	wr(g_gpu, GPU_CMD, GPU_CMD_SOFT_RESET);
 +	if (!poll(g_gpu, GPU_INT_RAWSTAT, IRQ_RESET_COMPLETED,
 +	    IRQ_RESET_COMPLETED, 100)) {
-+		IOLog("SWEET MALI: soft reset timeout, rawstat 0x%x status 0x%x\n",
++		IOLog("SWEET MALI: soft reset timeout, rawstat 0x%x status 0x%x; hard reset\n",
 +		    rd(g_gpu, GPU_INT_RAWSTAT), rd(g_gpu, GPU_STATUS));
-+		return false;
++		wr(g_gpu, GPU_CMD, GPU_CMD_HARD_RESET);
++		if (!poll(g_gpu, GPU_INT_RAWSTAT, IRQ_RESET_COMPLETED,
++		    IRQ_RESET_COMPLETED, 100)) {
++			IOLog("SWEET MALI: hard reset timeout, rawstat 0x%x status 0x%x\n",
++			    rd(g_gpu, GPU_INT_RAWSTAT), rd(g_gpu, GPU_STATUS));
++			return false;
++		}
 +	}
 +	wr(g_gpu, GPU_INT_CLEAR, 0xffffffffu);
++	/*
++	 * A reset clears the coherency setting: the GPU must not look into
++	 * the CPU caches.  It also puts back the L2 outstanding-transaction
++	 * limits that panfrost clears on every Bifrost reset.  Both go back
++	 * before the first job, including the reset after a hung job.
++	 */
++	wr(g_gpu, COHERENCY_ENABLE, COHERENCY_NONE);
++	wr(g_gpu, GPU_L2_MMU_CONFIG,
++	    rd(g_gpu, GPU_L2_MMU_CONFIG) & ~L2_MMU_LIMIT_EXTERNAL);
 +	/*
 +	 * Empty the L2: a stale line for a physical page the GPU has seen
 +	 * before would hide the job or the tables the CPU just wrote.  The
@@ -906,7 +932,7 @@ index 0000000..5c10138
 +	size = (size + 16383) & ~16383ull;
 +	IOBufferMemoryDescriptor *md =
 +	    IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-+	    kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
++	    kIODirectionInOut | kIOMemoryKernelUserShared, size, 16384);
 +	if (md == NULL) {
 +		return NULL;
 +	}
