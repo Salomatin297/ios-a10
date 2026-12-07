@@ -4,8 +4,8 @@
 
 This is the Galaxy A10 branch of the ios-sweet work. It ports Apple's open-source XNU kernel (xnu-8796.141.3, the iOS 16 generation) to the Exynos 7884B, with the stock iOS 16.7.16 (20H392) iPhone X userland as the target. The original ios-sweet sources are the starting point; the platform layer here is Exynos-specific.
 
-> **Status: 2026-11-08, milestone M2 complete — M3 in progress.**
-> The A10 boots XNU through the IOKit platform expert, CPU bring-up and `bsd_init`; probe13 reached `bsd_autoconf`/`kminit` and brought up the loopback and tunnel interfaces. Probe15 selected the internal eMMC root (`rd=emmcroot0`, GPT partition `userdata`) and opened it read-only; the HFS+ mount fails only because `userdata` does not contain an HFS+ volume yet. A 20 GiB HFSX root image is built in CI from the iPhone X IPSW, downloaded and SHA256-verified; probe16 plus the TWRP write ZIP are ready, and the destructive write into `userdata` is pending. New drivers for the GPIO keys (0096) and the S2MU005 fuel gauge (0097, `a10battery=1`) are in CI for probe17. No iOS userland, `launchd` or GUI runs on the phone yet. The first-boot forecast is in `docs/A10_FORECAST.ru.md`.
+> **Status: 2026-12-07 — full-RAM/2-core branch is offline-validated, waiting for hardware.**
+> The port has already reached iOS userland on the phone: probe40/46 mounted the HFSX root from `userdata`, ran `launchd`, brought up SpringBoard, touch and the power key, and reached the GUI. The current branch changes the memory geometry to the full 1679 MiB window (`0x80000000 + 0x68F00000`) and fixes the commpage/PTE path (0168), then adds a real HSI2C touch transport (0169) with a stack-bound fix (0170). The last flashed image, probe95, used the old `0xC4000000/0x24F00000` ADT and no `sweet_mem4g=1`, so it is **not** a valid test; probe83 remains the last known-good image. QEMU passes 1/2/4 cores for 0168 and early boot for 0169/0170, but it does not reach `a10_touch_init()`; HSI2C and the current GUI line are not hardware-validated yet. The phone is currently unavailable. See `docs/QEMU_A10.md` and the local readiness log for the exact flash order.
 
 ## Device
 
@@ -13,12 +13,12 @@ This is the Galaxy A10 branch of the ios-sweet work. It ports Apple's open-sourc
 | --- | --- |
 | Model | Samsung Galaxy A10, SM-A105F |
 | SoC | Exynos 7884B: 2× Cortex-A73 + 6× Cortex-A53, ARMv8.0 (no LSE, no PAN) |
-| RAM | 2 GB. The kernel payload uses bank 2: `0xC0000000` + `0x40000000` |
-| Storage | 32 GB eMMC (DW-MMC with 64-bit FIFO), plus a microSD card for flashing |
-| Display | 720×1600 S6D7AT0B panel; the bootloader leaves a framebuffer at `0xEC000000` |
+| RAM | 2 GB. The current kernel payload uses the full `0x80000000` + `0x68F00000` window (1679 MiB) and keeps the secure/TIMA holes out of the VM |
+| Storage | 32 GB eMMC (DW-MMC with 64-bit FIFO); no microSD in the current bring-up, flashes and logs go through TWRP ADB |
+| Display | 720×1600 S6D7AT0B panel; the bootloader leaves a framebuffer at `0xEC000000`. iOS is presented as 1125×2436@3 and fitted to the panel |
 | Interrupts | GIC-400 (GICv2): distributor `0x12301000`, CPU interface `0x12302000` |
 | eMMC controller | `0x13500000`, CMDQ `0x13508000`, INTID 178 |
-| USB | Data lines are broken on this unit: no adb/fastboot. Every iteration is a TWRP ZIP on microSD |
+| USB | ADB is available from TWRP; normal Android adb/fastboot is not used for this port |
 
 The device is an experimental bring-up target. Android is already erased; the stock boot/recovery/modem/persist partitions were backed up before any work. iOS is intended to live in the existing `userdata` partition, without changing the GPT.
 
@@ -29,26 +29,30 @@ The device is an experimental bring-up target. Android is already erased; the st
 | **M0** — EL1, live FDT, GICv2, framebuffer | ✅ confirmed on device (probe #1/#2) |
 | **M1** — eMMC read-only, 64-bit FIFO | ✅ confirmed on device (probe #8, 2026-11-07) |
 | **M2** — XNU boots on the A10 to the console | ✅ confirmed on device (probe #13, 2026-11-08): XNU reaches `bsd_init`/`kminit` |
-| **M3** — HFS+ root + `launchd` | 🔄 probe15 opened the eMMC root (`userdata`); 20 GiB HFSX image built, downloaded and verified, write ZIP ready, not yet written |
-| **M4** — iOS GUI (SpringBoard, touch, buttons) | ⏳ blocked on M3; GPIO buttons (0096) and S2MU005 battery (0097) are ready for probe17 |
+| **M3** — HFS+ root + `launchd` | ✅ confirmed on device (probe40): HFSX root on `userdata`, userland and `launchd` run |
+| **M4** — iOS GUI (SpringBoard, touch, buttons) | ✅ confirmed on device (probe40/46): SpringBoard, touch, battery and power key worked |
+| **M5** — full-RAM/2-core branch | 🔄 0168/0170 compiled and QEMU-validated; probe96/probe97 ready, hardware test pending |
+| **M6** — 4 cores on the current branch | ⏸ deferred: probe70 waitq/turnstile corruption is not explained; 3 cores forbidden |
 
 ### What works today
 
 - A shim packaged as an Android `boot.img` v1 enters EL1, reads the live FDT passed by SBOOT and loads an XNU payload with a generated Apple Device Tree.
-- XNU starts on the A10 with 4K pages, GICv2 interrupts, the generic timer and a framebuffer console at 720×1600.
-- The kernel reaches the IOKit platform expert; `AppleCLCD` publishes the display and the boot log is visible on the panel.
-- The `SweetCPU` personality matches the A10 CPU node, `ml_processor_register()` succeeds and the boot CPU enters `initCPU()`.
-- XNU completes CPU startup, `bsd_init` and `kminit`; `bsd_autoconf` configures `lo0`, `gif0` and `stf0` (probe #13).
+- XNU starts on the A10 with GICv2 interrupts, the generic timer and a framebuffer console at 720×1600.
+- The historical probe40/46 line reached the iOS userland: HFSX root from `userdata`, `launchd`, SpringBoard, touch, battery and the power key.
+- The current full-RAM branch (0168) is CI-green and passes QEMU 1/2/4 cores with `kmem claims=883a98000` and `placed=free0`; the 2-core device payload and boot image are built and checked.
+- 0169/0170 add the HSI2C touch transport and the `sec_ts_write()` bound; CI is green. QEMU only reaches early boot, so this is not touch validation.
 - The DW-MMC eMMC path reads CID, EXT_CSD, MBR (`0xAA55`) and the GPT header (`EFI PART`) using 64-bit FIFO elements.
 - The kernel contains no ARMv8.1 LSE instructions; CI scans for them.
-- New A10 drivers (probe17, in CI): polled GPIO buttons on GPA1 (`0096`) and a read-only S2MU005 fuel-gauge/charger backend for `IOPMPowerSource` (`0097`, enabled with `a10battery=1`). Both are compile-tested only so far.
 
 ### What does not work yet
 
-- **SMP:** the A10 firmware accepts `PSCI CPU_ON` but secondary cores do not acknowledge it. Bring-up is single-CPU for now.
-- **iOS root:** there is no HFS+ volume yet, so `IOFindBSDRoot` mounts nothing. Probe15 validated the eMMC/GPT path; the 20 GiB HFSX image is built, downloaded and verified but not yet written to `userdata`, so `launchd` is still M3 work.
-- **GUI:** no SpringBoard. Buttons and battery have drivers awaiting a device run; touch, Wi-Fi, Bluetooth, cellular, audio, camera and GPU have no drivers.
-- **USB:** no data connection; logs are read by photographing the screen or from the TWRP/ZIP log on the microSD card.
+- **Current hardware test:** probe96/probe97 (0168/0170, 2 cores) have not run on the phone. The phone is unavailable; probe95 is invalid because of the old ADT.
+- **SMP:** 2 cores are the next hardware target. Four cores are deferred until the probe70 waitq/turnstile corruption is understood; three cores are forbidden.
+- **GUI on the current branch:** SpringBoard worked on probe40/46, but the full-RAM/2-core branch has not reached it on hardware yet.
+- **GPU:** no Metal driver; composition is CPU copy + nearest-neighbour scale at roughly 1–2 fps. Panfrost/Mesa is the realistic acceleration path.
+- **Audio, Wi-Fi, Bluetooth, cellular, camera, sensors:** no XNU drivers or firmware integration yet.
+- **Power menu:** the power key can shut down the SoC; the iOS power menu/display wake path is still unverified.
+- **Logs:** TWRP has no `/dev/mem`, so the DRAM panic buffer is not readable from recovery; boot logs come from the in-kernel ring on the next boot or from photos.
 
 ## How it boots
 
@@ -77,13 +81,20 @@ The downloaded `kernel.development.sweet` is packed into the boot image by the l
 
 ### Flash on the phone
 
-1. Copy `a10_probeNN.zip` to the root of a FAT32 microSD card.
-2. TWRP → Mount → enable **Micro SD card**.
-3. Install → select the ZIP → swipe. Do **not** enable ZIP signature verification.
-4. Reboot and photograph the screen.
-5. Return the card: the previous boot image is in `a10/backup/`, the installer log in `a10/probeNN.log`.
+The current unit has no microSD; use TWRP ADB. The ZIP installer writes only
+the `boot` partition and backs up the old image first.
 
-Rollback: `a10_restore_boot.zip` searches for the newest `boot.before-probeNN.img`, then the known probe backups, then the stock image.
+1. Boot TWRP, connect USB, check `adb devices`.
+2. `adb push a10_probeNN.zip /tmp/` (or push `boot-a10-2core-*.img` and `dd`
+   it to `/dev/block/by-name/boot` after the same backup).
+3. TWRP → Install → select the ZIP → swipe. Do **not** enable ZIP signature
+   verification.
+4. Reboot and photograph the screen / pull `a10/probeNN.log`.
+5. The previous boot image is in `a10/backup/boot.before-probeNN.img`.
+
+Rollback: `a10_restore_boot.zip` searches for the newest
+`boot.before-probeNN.img`, then the known probe backups, then the stock image.
+A microSD card can still be used as a fallback if one is available.
 
 ## A10 patch series
 
@@ -102,6 +113,10 @@ The A10 platform layer is a continuation of the ios-sweet patch series:
 | `0092` | `IOFindBSDRoot` hook for `emmcroot0` → `sweet_emmc_rootdev()` |
 | `0093` | `SweetCPU` personality for `arm,cortex-a53`, CPU match logging, IOKit/startup traces |
 | `0094` | Correct GICv2 `GICD_SGIR` self-SGI filter (`TargetListFilter` is bits `[25:24]`) and CPU-timeout diagnostics |
+| `0167` | Harden the kmem claim loop, clamp `zsize`, check `vm_map_sizes` outputs and guard the zone submap |
+| `0168` | Align the commpage text VA to a VM page, bound the slot retry, check commpage allocation/`pmap_enter_addr` |
+| `0169` | Touch HSI2C transport (QCH/PCLK/USI0, polled auto mode) with bit-bang fallback |
+| `0170` | Reject `sec_ts_write()` commands that overrun the four-byte register buffer |
 
 CI checks a marker for every A10 patch, including the SGIR fix, so a patch that does not apply cleanly cannot produce a green build.
 
@@ -113,10 +128,10 @@ CI checks a marker for every A10 patch, including the SGIR fix, so a patch that 
 | Interrupts | GICv3 | GIC-400, GICv2 |
 | Page size | 16K | 4K hardware PTEs; 16K kernel VM pages when `memSize > 1 GiB` (mixed `PAGE_RATIO=4`) |
 | CPU baseline | 6× A55 via PSCI | 4 exposed CPUs (2× A73 + 2× A53); boot MPIDR `0x100`; 2/4-core QEMU passed, 2-core hardware pending |
-| Boot | `fastboot boot`, nothing flashed | microSD/TWRP ZIP writes the `boot` partition |
-| Display | 1080×2400 panel presented as 1125×2436 | 720×1600 panel, kernel framebuffer console |
+| Boot | `fastboot boot`, nothing flashed | TWRP ADB/ZIP writes the `boot` partition |
+| Display | 1080×2400 panel presented as 1125×2436 | 720×1600 panel; iOS presented as 1125×2436@3 and fitted |
 | Storage | UFS driver | DW-MMC eMMC driver |
-| Status | iOS home screen | XNU console / IOKit; 1/2/4-core QEMU; no userland yet |
+| Status | iOS home screen | iOS userland/GUI reached on probe40/46; full-RAM 0168/0170 waiting for 2-core hardware test |
 
 ## Key hardware facts
 

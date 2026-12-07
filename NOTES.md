@@ -2084,3 +2084,39 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   `kmem` lines on the video console.  If the largest-hole anchor is right the
   boot proceeds past kmem; if not, `kmem free` vs `kmem holes` shows whether
   `vm_map_sizes` and the hole list disagree.
+
+## Status 2026-12-07: full-RAM 0168, touch 0169/0170, QEMU blind spot
+
+- 0168 (commpage text VA alignment, bounded retry, commpage allocation
+  checks) is CI-green in run `46043627792`; QEMU passes 1/2/4 cores with
+  `kmem claims=883a98000` and `placed=free0`.  The phone has not run 0168:
+  probe95 was built with the old `0xC4000000/0x24F00000` ADT and no
+  `sweet_mem4g=1`, so it is not a valid test.
+- 0169 (`92761a4`) adds the touch HSI2C transport at `0x13930000` (USI0
+  channel 1): QCH `0x10013008`, PCLK gate `0x10012028`, USI0 mode 2 default
+  (3 as an experiment), GPC2-2/3 function 2, as-found timing with the
+  `FS2=0x7c0ff8f8` fallback, polled auto-mode transfers, 24-bit trailing
+  count, NAK-vs-error classification, bounded 100 ms/20 ms polling and
+  automatic bit-bang fallback.  Bit-bang remains the default under QEMU
+  and the first hardware test.
+- 0170 (`a1a9f9c`) fixes the `sec_ts_write()` stack bound: `uint8_t buf[4]`
+  holds the register plus at most three data bytes, so `len==4` must be
+  rejected.  The resulting kernel is byte-identical to 0169
+  (`B9925636...`) because current callers pass 0 or 2; it is source
+  hardening, not a new machine-code build.
+- CI `47858161214` is green.  QEMU 0169/0170 runs only reach
+  `SWEET CPU: boot logical=0`; they never enter `sweet_emmc_rootdev()` and
+  therefore never call `a10_touch_init()`.  The QEMU passes prove early
+  boot only, not HSI2C or touch.  This limitation is documented in
+  `docs/QEMU_A10.md`.
+- Device artifacts prepared: `a10-2core-0168.bin`,
+  `a10-2core-0170.bin`, `boot-a10-2core-0168.img`,
+  `boot-a10-2core-0170.img`, `a10_probe96.zip` (0168) and
+  `a10_probe97.zip` (0170).  All use the full-RAM ADT with CPU order
+  `0x100,0x0` and `cpus=2`.  Boot/ZIP checks were fixed to read the
+  embedded ADT and the actual ZIP path; both previously gave false
+  verdicts.
+- Hardware order remains: pull the probe95 log, flash probe96 (0168,
+  2 cores), verify kmem/launchd/GUI, then probe97 with
+  `a10touch_bus=2`, then auto and HSI2C-only.  Four cores stay deferred
+  until two cores are stable; three cores remain forbidden.

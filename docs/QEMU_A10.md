@@ -99,6 +99,30 @@ with the random ADT seed, not with a leak. CPUs published N/N and
 probe70's hardware waitq/turnstile instability; timing and interrupt load
 differ, so the 4-core hardware retry stays deferred.
 
+## 0169/0170 early-boot runs and the touch blind spot
+
+Kernel CI `46685264264` (`92761a4`) built 0169; CI `47858161214`
+(`a1a9f9c`) built 0170. Both artifacts are 16,741,064 bytes with sha256
+`B992563635D60AEE650C57A9BCF6849D37531821C78DFBE40686B28879224706`.
+They are byte-identical: all current `sec_ts_write()` callers pass
+`len=0` or `len=2`, so the 0170 bound change does not alter the generated
+code. Treat 0170 as source hardening, not a different kernel.
+
+| run | CPUs | time | result |
+| --- | --- | --- | --- |
+| `qemu-0169-1core-fresh` | 1 | 5 s | no panic, 174 sweetlog lines |
+| `qemu-0169-2core` | 2 | 8 s | no panic, 179 sweetlog lines |
+| `qemu-0169-4core-fresh` | 4 | 5 s | no panic, 189 sweetlog lines |
+| `qemu-0170-2core` | 2 | 8 s | no panic, 179 sweetlog lines |
+
+All four runs stop at `SWEET CPU: boot logical=0` in
+`_processor_idle`/`_ml_get_timebase`. They never reach
+`sweet_emmc_rootdev()`, so `a10_touch_init()` is not called and none of
+the HSI2C/QCH/PCLK/USI MMIO executes. The 62.5 MHz guard, QCH/PCLK
+readback, pinmux and timing paths are therefore **not exercised by
+QEMU**. Do not cite these runs as touch validation; the QEMU result only
+covers early boot and the absence of a general-code regression.
+
 ## Output and exit codes
 
 The runner always writes `fb.png`, `fb.txt` (with `--kernel`), `regs.txt`,
