@@ -251,6 +251,9 @@ jobs:
           need dxb/xnu/osfmk/vm/vm_map.c 'all three outputs are optional' present '0167 vm_map_sizes NULL outputs'
           need dxb/xnu/osfmk/kern/zalloc.c 'zone map may never exceed' present '0167 zsize VA clamp'
           need dxb/xnu/osfmk/kern/zalloc.c 'cannot place the VM submap' present '0167 zone start guard'
+          need dxb/xnu/bsd/dev/a10_touch.c 'a10_touch_hsi2c_message' present '0169 HSI2C transport'
+          need dxb/xnu/bsd/dev/a10_touch.c 'a10touch_bus' present '0169 transport boot arg'
+          need dxb/xnu/bsd/dev/a10_touch.c '(unsigned)len >= sizeof(buf)' present '0170 touch command buffer bound'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
