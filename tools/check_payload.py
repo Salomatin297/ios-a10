@@ -33,11 +33,11 @@ ok = True
 if magic != b"SWEETXNU":
     print("FAIL: bad magic")
     ok = False
-if phys_base != 0x80000000:
-    print("FAIL: phys_base is not the ADT dram-base")
+if phys_base != 0x82000000:
+    print("FAIL: phys_base is not the shifted A10 dram-base 0x82000000")
     ok = False
-if mem_size != 0x68F00000:
-    print("FAIL: mem_size is not the ADT dram-size")
+if mem_size != 0x66F00000:
+    print("FAIL: mem_size is not the A10 dram-size 0x66F00000")
     ok = False
 if phys_base % 0x2000000:
     print("FAIL: phys_base is not 32 MiB aligned")

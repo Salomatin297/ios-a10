@@ -11,6 +11,10 @@ Any other order silently tests a different machine.  This checker exists
 because probe95 was built with dist/a10.adt (dram-base 0xC4000000, wrong
 size, no sweet_mem4g=1) and was not a valid full-RAM test.
 
+probe96 used the unshifted 0x80000000 base and overwrote SBOOT's
+sec_debug_magic.  The current layout starts at 0x82000000 (32 MiB up,
+still 32 MiB aligned) and ends at the unchanged panic log 0xE8F00000.
+
 Usage:
     python tools/check_adt.py work/a10-fullram-4cpu.adt
 """
@@ -22,9 +26,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
 
-DRAM_BASE = 0x80000000
-DRAM_SIZE = 0x68F00000
-PANIC_BASE = DRAM_BASE + DRAM_SIZE
+DRAM_BASE = 0x82000000
+DRAM_SIZE = 0x66F00000
+PANIC_BASE = 0xE8F00000
 PANIC_SIZE = 0x100000
 FB_BASE = 0xEC000000
 FB_SIZE = 0x1400000

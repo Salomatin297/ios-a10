@@ -3,9 +3,10 @@
 
   qemu-a10.py PAYLOAD OUTDIR [--secs N] [--kernel KERNEL] [--live-serial]
 
-The A10 port boots with phys_base 0x80000000 and the whole 0x68F00000
-window; QEMU virt RAM starts at 0x40000000, so 3 GiB covers the kernel,
-the panic log at 0xE8F00000 and the framebuffer at 0xEC000000.  The board
+The A10 port boots with phys_base 0x82000000 and the 0x66F00000 window
+that ends at the unchanged panic log 0xE8F00000; QEMU virt RAM starts at
+0x40000000, so 4 GiB covers the kernel, the log and the framebuffer at
+0xEC000000.  The board
 is GICv2 (distributor 0x08000000, CPU interface 0x08010000), the same
 addresses the A10 ADT advertises after the 0x01000000 soc offset.
 
@@ -50,10 +51,15 @@ QEMU_FALLBACK = r'C:\Program Files\qemu\qemu-system-aarch64.exe'
 
 # shim-a10/loader.c: fixed A10 reservations, already 16K aligned.
 HOLES = [
-    (0x91200000, 0x91700000),	# Samsung secure logs
+    (0x89000000, 0x89d30000),	# Linux/TWRP initrd (not used by XNU)
+    (0x8a000000, 0x8a030000),	# live FDT copy seen by Linux
+    (0x90000000, 0x9001c000),	# ECT
+    (0x91200000, 0x92408000),	# exynos-snapshot (18 MiB)
     (0xb8000000, 0xb8200000),	# TIMA
     (0xbd800000, 0xc0000000),	# bank 0/1 gap: no DRAM
     (0xc0000000, 0xc0080000),	# bank 1 seclog_mem
+    (0xe0000000, 0xe0d00000),	# unknown Linux reservation
+    (0xe4800000, 0xe8f00000),	# video_stream/wifibt/abox CMA
 ]
 
 

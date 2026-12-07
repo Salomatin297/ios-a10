@@ -30,10 +30,12 @@ A10 facts:
       bank 1  0xC0000000 + 0x40000000  seclog 0xC0000000+0x80000,
         wifibt 0xE9000000, abox 0xE9400000, framebuffer 0xEC000000+0x1400000,
         modem_if 0xF5400000, cp_ram_logging 0xFCC00000, gnss 0xFFC00000.
-    The kernel gets all of DRAM from 0x80000000 up to the panic log at
+    The kernel gets DRAM from 0x82000000 (32 MiB above bank 0's base, so
+    SBOOT's sec_debug_magic at 0x80000000 survives) up to the panic log at
     0xE8F00000.  The shim hands XNU the ranges it must not touch (its own
-    live tree, the secure logs, TIMA, the bank gap, bank 1's seclog) as
-    holes in the boot_args page; see xnu patch 0162.
+    live tree, the TWRP initrd, ECT, the secure logs, TIMA, the bank gap,
+    bank 1's seclog and the wifibt/abox/video CMA) as holes in the
+    boot_args page; see xnu patch 0162.
 """
 
 import hashlib, os, struct, sys
@@ -41,14 +43,16 @@ import hashlib, os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
 
-# Kernel-managed RAM: all of DRAM from bank 0's base, 0x80000000..0xE8F00000
-# (1.64 GiB).  The base is 32 MiB aligned because start.s maps the kernel
-# with a 32 MiB block; the top 1 MiB (0xE8F00000) is the panic log, carved
-# off the dram range.  The ranges the kernel must not use (SBOOT's tree,
-# Samsung's secure logs, TIMA, the bank gap, bank 1's seclog) are holes
-# handed over by the shim; see xnu patch 0162.
-PHYS_BASE = 0x80000000
-MEM_SIZE = 0x68f00000		# 0xE8F00000 - PHYS_BASE (panic log excluded)
+# Kernel-managed RAM: 0x82000000..0xE8F00000 (1647 MiB).  probe96 used
+# 0x80000000 and overwrote SBOOT's sec_debug_magic; shifting the base by
+# 32 MiB keeps it outside the kernel image while staying 32 MiB aligned
+# for start.s.  The top 1 MiB (0xE8F00000) is the panic log, carved off
+# the dram range.  The ranges the kernel must not use (SBOOT's tree,
+# TWRP initrd, ECT, Samsung's secure logs, TIMA, the bank gap, bank 1's
+# seclog, wifibt/abox/video CMA) are holes handed over by the shim; see
+# xnu patch 0162.
+PHYS_BASE = 0x82000000
+MEM_SIZE = 0x66f00000		# 0xE8F00000 - PHYS_BASE (panic log excluded)
 # Panic log buffer, carved off the TOP of the dram range and exposed to
 # XNU as /pram + /chosen/embedded-panic-log-size.
 PANIC_LOG_SIZE = 0x100000
