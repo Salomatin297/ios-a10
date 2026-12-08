@@ -1,0 +1,299 @@
+diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
+--- a/bsd/dev/sweet_emmc.c
++++ b/bsd/dev/sweet_emmc.c
+@@ -34,6 +34,9 @@
+ /* bsd/dev/sweet_ufs.c: the console ring shared by all SWEET boards. */
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern uint64_t sweet_log_position(void);
++extern void sweet_log_append(const char *c, int size);
++/* osfmk/arm64/sweet_early.c: lock-free on-screen bring-up marker. */
++extern void sweet_early_status(const char *label);
+ /* osfmk/kern/waitq.c: 4-core panic diagnostic, see sweet_wq_check(). */
+ extern void sweet_wq_check(const char *tag);
+ extern unsigned int sweet_wq_bad_count(void);
+@@ -1463,11 +1466,28 @@
+ sweet_emmc_log_flush_now(const char *tag)
+ {
+ 	int error;
++	boolean_t try_only;
+ 
+ 	if (!sweet_emmc_log_enabled || !se.writable) {
+ 		return;
+ 	}
+-	lck_mtx_lock(&sweet_emmc_lock);
++	/*
++	 * 0173: the SMP step markers run inside processor_startup() after
++	 * splsched().  A sleepable lck_mtx_lock() there can block forever: the
++	 * log thread may own sweet_emmc_lock and have been preempted on this
++	 * same CPU, and it cannot run until preemption is restored.  Use
++	 * try_lock whenever interrupts or preemption are disabled; the text is
++	 * already in the ring and the next safe marker flushes it.
++	 */
++	try_only = !ml_get_interrupts_enabled() ||
++	    get_preemption_level() != 0 || ml_at_interrupt_context();
++	if (try_only) {
++		if (!lck_mtx_try_lock(&sweet_emmc_lock)) {
++			return;
++		}
++	} else {
++		lck_mtx_lock(&sweet_emmc_lock);
++	}
+ 	error = sweet_emmc_log_flush();
+ 	lck_mtx_unlock(&sweet_emmc_lock);
+ 	if (error) {
+@@ -1476,14 +1496,30 @@
+ }
+ 
+ /*
+- * 0161: synchronous SMP bring-up step marker.  printf() reaches the console
+- * ring; kprintf() does not.  The flush puts the line on the eMMC before the
+- * next step can wedge the boot core.
++ * 0161/0173: SMP bring-up step marker.  Append directly to the persistent
++ * ring: printf() only reaches it through the console drain, which is skipped
++ * while preemption is disabled, so the old marker vanished exactly in the
++ * window it was meant to diagnose.  The screen line and the best-effort
++ * try_lock flush give two independent copies of the last completed step.
+  */
+ void
+ sweet_emmc_step(const char *tag)
+ {
+-	printf("SWEET STEP: %s\n", tag);
++	char line[96];
++	int n;
++
++	if (tag == NULL) {
++		return;
++	}
++	n = snprintf(line, sizeof(line), "SWEET STEP: %s\n", tag);
++	if (n < 0) {
++		return;
++	}
++	if ((size_t)n >= sizeof(line)) {
++		n = (int)sizeof(line) - 1;
++	}
++	sweet_log_append(line, n);
++	sweet_early_status(tag);
+ 	sweet_emmc_log_flush_now(tag);
+ }
+ 
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -23,10 +23,13 @@
+ #define EARLY_COLS (EARLY_WIDTH / EARLY_CELL_W)
+ 
+ extern unsigned char iso_font[256 * 16];
++extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c */
+ 
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+ static unsigned int early_started, early_disabled, early_panicking;
++static char sweet_panic_line[256];
++static unsigned int sweet_panic_line_len;
+ 
+ static void
+ sweet_early_clear_row(void)
+@@ -126,18 +129,95 @@
+ 	sweet_early_putc('\n');
+ }
+ 
++/*
++ * 0173: draw a compact SMP bring-up marker in the bottom two text rows.
++ * The normal framebuffer console is muted once the GUI presents, and the
++ * ring/eMMC paths can be wedged by the very step being diagnosed.  Direct
++ * framebuffer writes need no locks, scheduler or block device, so the last
++ * marker stays on the panel for a photo even after a hard hang.
++ */
++void
++sweet_early_status(const char *label)
++{
++	unsigned int saved_row, saved_col, saved_started, saved_disabled;
++
++	if (early_panicking || label == NULL) {
++		return;
++	}
++	saved_row = early_row;
++	saved_col = early_col;
++	saved_started = early_started;
++	saved_disabled = early_disabled;
++
++	early_disabled = 0;
++	early_started = 1;
++	early_row = EARLY_ROWS - 2;
++	sweet_early_clear_row();
++	early_row = EARLY_ROWS - 1;
++	sweet_early_clear_row();
++	early_row = EARLY_ROWS - 2;
++	early_col = 0;
++	sweet_early_string("SMP: ");
++	for (const char *p = label; *p; p++) {
++		unsigned char c = (unsigned char)*p;
++		sweet_early_putc((c >= 0x20 && c < 0x7f) ? (char)c : '?');
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	early_row = saved_row;
++	early_col = saved_col;
++	early_started = saved_started;
++	early_disabled = saved_disabled;
++}
++
++static void
++sweet_early_panic_putc(char c)
++{
++	if ((size_t)sweet_panic_line_len < sizeof(sweet_panic_line)) {
++		sweet_panic_line[sweet_panic_line_len++] = c;
++	}
++}
++
+ void
+ sweet_early_panic(const char *fmt, va_list *args)
+ {
+-	if (early_disabled || early_panicking) {
++	if (early_panicking) {
+ 		return;
+ 	}
+ 	early_panicking = 1;
++
++	/*
++	 * 0173: the normal console is muted after the GUI presents, and its
++	 * locks may be owned by a CPU that never reaches the kernel.  Force the
++	 * bootstrap framebuffer back on and draw the panic before the debugger
++	 * tries to stop the other cores.
++	 */
++	early_disabled = 0;
++	early_started = 0;
++	early_row = 0;
++	early_col = 0;
++
+ 	sweet_early_string("\nSWEET EARLY PANIC: ");
++	sweet_panic_line_len = 0;
+ 	va_list copy;
+ 	va_copy(copy, *args);
+-	_doprnt(fmt, &copy, sweet_early_putc, 16);
++	_doprnt(fmt, &copy, sweet_early_panic_putc, 16);
+ 	va_end(copy);
++
++	/*
++	 * Mirror the same text into the persistent ring without any lock.  The
++	 * panic path flushes this ring with try_lock before it stops the CPUs.
++	 */
++	sweet_log_append("SWEET PANIC: ", 13);
++	if (sweet_panic_line_len != 0) {
++		sweet_log_append(sweet_panic_line, (int)sweet_panic_line_len);
++	}
++	sweet_log_append("\n", 1);
++
++	for (unsigned int i = 0; i < sweet_panic_line_len; i++) {
++		unsigned char c = (unsigned char)sweet_panic_line[i];
++		sweet_early_putc((c >= 0x20 && c < 0x7f) ? (char)c : '?');
++	}
+ 	sweet_early_putc('\n');
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -10,6 +10,7 @@
+ void sweet_early_mark(unsigned int stage, const char *label);
+ void sweet_early_hex(const char *label, uint64_t value);
+ void sweet_early_putc(char c);
++void sweet_early_status(const char *label);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+@@ -24,6 +25,10 @@
+ 	(void)label;
+ 	(void)value;
+ }
++static inline void sweet_early_status(const char *label)
++{
++	(void)label;
++}
+ static inline void sweet_early_disable(void) {}
+ #endif
+ 
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -833,8 +833,11 @@
+ 		scheduler_disable = true;
+ 	}
+ 
++	SWEET_STEP("ps: pre-spl");
+ 	s = splsched();
++	SWEET_STEP("ps: spl");
+ 	pset = processor->processor_set;
++	SWEET_STEP("ps: pre-pset");
+ 	pset_lock(pset);
+ 	SWEET_STEP("ps: pset-locked");
+ 	if (flags & LOCK_STATE) {
+@@ -846,6 +849,7 @@
+ 	if (processor->state == PROCESSOR_START) {
+ 		pset_unlock(pset);
+ 		splx(s);
++		SWEET_STEP("ps: wait-start");
+ 
+ 		processor_wait_for_start(processor);
+ 
+@@ -856,6 +860,7 @@
+ 	if ((processor->state != PROCESSOR_OFF_LINE) || ((flags & SHUTDOWN_TEMPORARY) && !processor->shutdown_temporary)) {
+ 		pset_unlock(pset);
+ 		splx(s);
++		SWEET_STEP("ps: bad-state");
+ 
+ 		lck_mtx_unlock(&processor_updown_lock);
+ 		return KERN_FAILURE;
+@@ -866,6 +871,7 @@
+ 	processor->last_startup_reason = reason;
+ 	pset_unlock(pset);
+ 	splx(s);
++	SWEET_STEP("ps: pset-unlocked");
+ 
+ 	/*
+ 	 *	Create the idle processor thread.
+@@ -930,6 +936,7 @@
+ 	SWEET_STEP("ps: bcast");
+ 	SWEET_STEP("ps: cpu_start");
+ 	result = cpu_start(processor->cpu_id);
++	SWEET_STEP("ps: cpu-started");
+ #if defined (__arm__) || defined (__arm64__)
+ 	assert(result == KERN_SUCCESS);
+ #else
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -962,6 +962,16 @@
+ 				continue;
+ 			}
+ 
++			/*
++			 * 0173: a CPU registered by ml_processor_register() but not
++			 * yet past cpu_machine_init() runs its reset stub with
++			 * interrupts off and can never acknowledge SIGPdebug.  Waiting
++			 * for it used to suppress the panic text of a failed CPU_ON.
++			 */
++			if (!(target_cpu_datap->cpu_flags & StartedState)) {
++				continue;
++			}
++
+ 			kern_return_t ret = cpu_signal(target_cpu_datap, SIGPdebug, (void *)NULL, NULL);
+ 			if (ret == KERN_SUCCESS) {
+ 				os_atomic_inc(&debugger_sync, relaxed);
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1081,6 +1081,13 @@
+ #if defined(SWEET)
+ 	/* No CPU/thread/debugger state is required for this first panic copy. */
+ 	sweet_early_panic(panic_format_str, panic_args);
++	/*
++	 * 0173: persist the panic before DebuggerTrapWithState().  Stopping the
++	 * other cores can block on a CPU that was registered but never reached
++	 * the kernel, and then the panic is never printed.  The sync uses
++	 * try_lock and all eMMC waits are bounded.
++	 */
++	sweet_emmc_log_sync();
+ #endif
+ 
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)

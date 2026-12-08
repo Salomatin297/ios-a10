@@ -2240,3 +2240,53 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   2 cores), verify kmem/launchd/GUI, then probe97 with
   `a10touch_bus=2`, then auto and HSI2C-only.  Four cores stay deferred
   until two cores are stable; three cores remain forbidden.
+
+
+## Status 2026-12-09: probe100 silent hang, 0173 safe SMP markers
+
+- probe100 (0161 kernel, 2 cores, `nointr_consio=1`, `sweetmali=1`,
+  sha256 `3F24A6E69155AC319C3CED88DCF817D9E3A1B82FB1157E61A4C06A6369456F53`)
+  stops after the second `SWEET STEP: ps: locked`.  The 202-line ring log has
+  no `panic(cpu`, no `Console I/O`, no `SWEET MALI`.  probe101
+  (`sweetmali=0`, sha256
+  `B7914AB5D2839AD47E150EC2F69D879DEA369C3684196FE29D2DD44D1927FB23`) is
+  built and remains the unflashed control.
+- The 0161 markers run inside `processor_startup()`, and the first marker
+  after `splsched()` (`ps: pset-locked`) calls
+  `sweet_emmc_log_flush_now()`, which takes the sleepable
+  `sweet_emmc_lock`.  If the log thread owns that mutex and was preempted on
+  cpu0, the boot thread can never make progress because preemption is
+  disabled, so the owner cannot run again.  `printf()` also only reaches the
+  persistent ring through the console drain, which is skipped at that
+  preemption level; the `ps: pset-locked` text therefore was never written
+  to the ring used by the eMMC flush.
+- A panic in that window was equally invisible: the bootstrap console is
+  disabled after `serial_init()`, the video console is muted by
+  `sweetfb_noconsole=1`, and `DebuggerXCallEnter()` waited for a `SIGPdebug`
+  ack from cpu1.  `ml_processor_register()` had already registered cpu1, but
+  it had not reached `cpu_machine_init()`, so it could not acknowledge.
+- 0173 (`xnu/patches/0173-a10-smp-safe-markers.patch`) is one batch:
+  1. `sweet_emmc_step()` appends `SWEET STEP` directly to the lock-free
+     console ring, draws the same tag in the bottom two framebuffer rows
+     (`sweet_early_status()`), and only then attempts a flush.
+  2. `sweet_emmc_log_flush_now()` uses `lck_mtx_try_lock()` whenever
+     interrupts, preemption or IRQ context forbid sleeping; a contended
+     flush is skipped and the next safe marker writes the accumulated ring.
+  3. `sweet_early_panic()` ignores `early_disabled`, draws the panic on the
+     panel, and mirrors it into the persistent ring before any debugger work.
+  4. `panic_trap_to_debugger()` calls `sweet_emmc_log_sync()` immediately
+     after that first copy, so the panic reaches the eMMC even if stopping
+     the other cores hangs.
+  5. `DebuggerXCallEnter()` skips CPUs that do not have `StartedState` set.
+- New processor markers: `ps: pre-spl`, `ps: spl`, `ps: pre-pset`,
+  `ps: pset-locked`, `ps: state-ok`, `ps: pset-unlocked`, `ps: wait-start`,
+  `ps: bad-state`, `ps: cpu-started`.
+- Offline: 0173 applies cleanly to the 0172 tree; the applied result is
+  byte-identical to the edited build tree (CRLF-normalised locally).
+  probe102 uses the probe100 cmdline, the same full-RAM ADT
+  (`0x82000000 + 0x66F00000`) and only the new kernel.
+- Next: push 0173, download the CI `xnu-kernel-only` artifact, build
+  probe102 with `build_probe_smp.ps1 -Version 102 -Cpus 2`, verify
+  SHA256/ADT/cmdline, then request explicit flash confirmation.  If the
+  phone panics, photograph the bottom `SMP:` line and the top
+  `SWEET EARLY PANIC:` text before rebooting.
