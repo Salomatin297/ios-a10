@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/a10_touch.c b/bsd/dev/a10_touch.c
-index 03229d0..50a0105 100644
+index 03229d0..2f0d7b5 100644
 --- a/bsd/dev/a10_touch.c
 +++ b/bsd/dev/a10_touch.c
 @@ -54,10 +54,13 @@
@@ -28,7 +28,7 @@ index 03229d0..50a0105 100644
  
  /* hsi2c@13930000, USI0 channel 1, GATE_HSI2C0. */
  #define A10_HSI2C_PA               0x13930000u
-@@ -256,6 +260,22 @@ static uint32_t a10_touch_fs3;
+@@ -256,6 +260,23 @@ static uint32_t a10_touch_fs3;
  static uint32_t a10_touch_sla;
  static uint32_t a10_touch_conf;
  
@@ -36,6 +36,7 @@ index 03229d0..50a0105 100644
 +
 +#define A10_TOUCH_SIM_QUEUE   8
 +#define A10_TOUCH_SIM_PERIOD  20	/* event reads between scripted events */
++#define A10_TOUCH_SIM_POLLS   400	/* bounded poll loop for the QEMU stand */
 +
 +static struct {
 +	bool active;
@@ -51,7 +52,21 @@ index 03229d0..50a0105 100644
  static uint32_t
  a10_touch_rd(uint32_t off)
  {
-@@ -282,6 +302,140 @@ a10_touch_wait_ms(unsigned ms)
+@@ -277,11 +298,154 @@ a10_touch_wait_ms(unsigned ms)
+ {
+ 	uint64_t deadline;
+ 
++	/*
++	 * QEMU's virt board reaches this thread before bsd_init with timer
++	 * interrupts still masked, so a timed block never returns.  The
++	 * model has no timing to respect; the poll loop below bounds itself
++	 * instead of waiting.
++	 */
++	if (a10_touch_bus == A10_TOUCH_BUS_SIM) {
++		return;
++	}
+ 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+ 	(void)assert_wait_deadline(&a10_touch_chan, THREAD_UNINT, deadline);
  	thread_block(THREAD_CONTINUE_NULL);
  }
  
@@ -192,7 +207,7 @@ index 03229d0..50a0105 100644
  /* ---- open-drain bit-bang on GPC2-2 / GPC2-3 ---------------------------- */
  
  static void
-@@ -1079,6 +1233,12 @@ a10_i2c_write(uint8_t addr, const uint8_t *buf, int len)
+@@ -1079,6 +1243,12 @@ a10_i2c_write(uint8_t addr, const uint8_t *buf, int len)
  {
  	bool ok;
  
@@ -205,7 +220,7 @@ index 03229d0..50a0105 100644
  	if (a10_touch_bus == A10_TOUCH_BUS_HSI2C) {
  		if (addr != A10_TOUCH_ADDR) {
  			return false;
-@@ -1096,6 +1256,12 @@ a10_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
+@@ -1096,6 +1266,12 @@ a10_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
  {
  	bool ok;
  
@@ -218,7 +233,7 @@ index 03229d0..50a0105 100644
  	if (a10_touch_bus == A10_TOUCH_BUS_HSI2C) {
  		if (addr != A10_TOUCH_ADDR) {
  			return false;
-@@ -1283,22 +1449,28 @@ a10_touch_bringup(void)
+@@ -1283,22 +1459,28 @@ a10_touch_bringup(void)
  	uint8_t ts[4] = { 0, 0, 0, 0 };
  	const uint8_t func[2] = { SEC_TS_DEFAULT_SETFUNC, 0 };
  
@@ -259,7 +274,11 @@ index 03229d0..50a0105 100644
  	}
  	if (!a10_touch_wait_app_mode(1500)) {
  		return false;
-@@ -1481,9 +1653,12 @@ a10_touch_thread(void *arg, wait_result_t result)
+@@ -1478,12 +1660,16 @@ a10_touch_thread(void *arg, wait_result_t result)
+ 	unsigned ticks = 0;
+ 	unsigned fails = 0;
+ 	unsigned hsi2c_fails = 0;
++	unsigned sim_polls = 0;
  
  	(void)arg;
  	(void)result;
@@ -275,7 +294,32 @@ index 03229d0..50a0105 100644
  	    a10_touch_ms, a10_touch_half_us);
  	for (;;) {
  		if (!up) {
-@@ -1550,6 +1725,7 @@ void
+@@ -1542,6 +1728,24 @@ a10_touch_thread(void *arg, wait_result_t result)
+ 			ticks = 0;
+ 			printf("A10 TOUCH: heartbeat events=%u\n", events);
+ 		}
++		if (a10_touch_bus == A10_TOUCH_BUS_SIM) {
++			/*
++			 * The stand starts before bsd_init, where a timed
++			 * block never wakes.  Run a fixed number of polls so
++			 * the scripted press/move/release and tap reach the
++			 * HID service, then park the thread for good.
++			 */
++			if (++sim_polls >= A10_TOUCH_SIM_POLLS) {
++				printf("A10 TOUCH: model self-test done, "
++				    "%u events after %u polls\n",
++				    events, sim_polls);
++				(void)assert_wait(&a10_touch_chan,
++				    THREAD_UNINT);
++				thread_block(THREAD_CONTINUE_NULL);
++				sim_polls = 0;
++			}
++			continue;
++		}
+ 		a10_touch_wait_ms((unsigned)a10_touch_ms);
+ 	}
+ }
+@@ -1550,6 +1754,7 @@ void
  a10_touch_init(void)
  {
  	int enabled = 1;
@@ -283,7 +327,7 @@ index 03229d0..50a0105 100644
  	thread_t thread;
  	kern_return_t kr;
  
-@@ -1568,6 +1744,7 @@ a10_touch_init(void)
+@@ -1568,6 +1773,7 @@ a10_touch_init(void)
  	    sizeof(a10_touch_half_us));
  	(void)PE_parse_boot_argn("a10touch_bus", &a10_touch_bus_arg,
  	    sizeof(a10_touch_bus_arg));
@@ -291,7 +335,7 @@ index 03229d0..50a0105 100644
  	(void)PE_parse_boot_argn("a10touch_usi", &a10_touch_usi_mode,
  	    sizeof(a10_touch_usi_mode));
  	if (!enabled) {
-@@ -1584,51 +1761,69 @@ a10_touch_init(void)
+@@ -1584,51 +1790,69 @@ a10_touch_init(void)
  	    a10_touch_bus_arg > A10_TOUCH_BUS_BITBANG) {
  		a10_touch_bus_arg = A10_TOUCH_BUS_AUTO;
  	}
@@ -397,7 +441,7 @@ index 03229d0..50a0105 100644
  	    a10_touch_bus_arg, a10_touch_usi_mode);
  
  	kr = kernel_thread_start(a10_touch_thread, NULL, &thread);
-@@ -1638,4 +1833,23 @@ a10_touch_init(void)
+@@ -1638,4 +1862,23 @@ a10_touch_init(void)
  		printf("A10 TOUCH: kernel_thread_start failed %d\n", kr);
  	}
  }
