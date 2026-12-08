@@ -89,9 +89,11 @@ def stage_hfs(tree):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tree", default=r"C:\Users\User\iOS-Port\ci\xnu-8796-base")
-    ap.add_argument("--upstream", default=r"C:\Users\User\iOS-Port\ref\ios-sweet-a30s-test\xnu\patches")
-    ap.add_argument("--a10", default=r"C:\Users\User\iOS-Port\ci\a10-patches")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument("--tree", default=os.path.join(root, "ci", "xnu-8796-base"))
+    ap.add_argument("--upstream", default=os.path.join(
+        root, "ref", "ios-sweet-a30s-test", "xnu", "patches"))
+    ap.add_argument("--a10", default=os.path.join(root, "ci", "a10-patches"))
     ap.add_argument("--keep", action="store_true", help="do not reset the tree first")
     a = ap.parse_args()
 

@@ -2,6 +2,22 @@
 
 ## >>> A10 PORT (Samsung Galaxy A10, SM-A105F) - active work 2026-11-13 <<<
 
+### >>> UPDATE 2026-12-08: probe97 log was stale; probe98 built <<<
+
+The 2026-12-07 probe97 image used the short diagnostic cmdline
+(`debug=0xc ... sweet_mem4g=1 nointr_consio=1`) and did not include
+`rd=emmcroot0` or `sweetlog=1`. The log read back afterwards therefore
+still held the previous probe83 boot (long cmdline, 591 MiB / 139323 free
+pages); it is not evidence that an old payload was still executing.
+`payload_info` in the boot image points at the correct appended payload
+(`0x1f800 -> 0x1f820`, size `0xff6980`).
+
+probe98 now embeds the full userland cmdline plus `sweet_mem4g=1`:
+payload 16,738,688 B `47090A...`, boot image 16,871,424 B `F6ED7B...`,
+ZIP 6,111,395 B `BB7EC1...`. `check_payload.py`/`check_bootimg.py` pass
+(`0x82000000 + 0x66F00000`, CPUs `0x100,0x0`). Device flash/test pending;
+only `boot` may be written.
+
 ### >>> UPDATE 2026-11-30: 0168 passes QEMU 1/2/4-core; panic/sweetlog dumps <<<
 
 **0168 is compiled (CI `46043627792`, success) and now executed in QEMU.**
@@ -1188,7 +1204,7 @@ Mach-O arm64 (`cf fa ed fe`, cputype `0x100000c`), `Info.plist` парсятся
 * `DefaultIconState*.plist` в `SpringBoard.app` — **data fork пуст (0 байт)**, то есть ресурс потерялся ещё при создании тома. Поэтому SpringBoard при каждой загрузке строит минимальный `IconState.plist`: 6 виджетов Today + Photos/App Store/Settings + док Phone/Safari/SMS (2720 байт) — это и есть «скудный» домашний экран. Переименование `IconState.plist` → `XconState.plist` (чтобы SpringBoard пересоздал файл) сработало — новый файл он действительно создал, но по пустому шаблону.
 * Том: 5 242 880 блоков по 4096 Б, свободно 2 258 963 блока (8.6 ГБ). **Битмап выделения устарел**: ядро при записи файлов его не обновляет (блок 3473838 с `IconState.plist` помечен свободным, хотя занят) — значит «свободные» блоки реально пригодны для записи.
 * Формат записи каталога в томе (нестандартный, пишет порт): `logicalSize` @+88, `totalBlocks` @+100, экстенты @+104 (8 слотов по 8 байт), лист-узел 8 КиБ, каталог начинается с блока 183714. Правка записи возможна (так уже делалось переименованием).
-* **Что нужно для полного решения:** (1) вернуть системные приложения в том — это перенос тысяч объектов из исходного образа iOS (`C:\Users\User\AppData\Local\Temp\opencode\ios-root.zip`, 6 ГБ, `ios-root.img.gz.part*`) с **созданием** каталогов и файлов в HFS+ (порт умеет только перезаписывать существующие файлы; вставки в B-дерево каталога нет) и (2) восстановить `DefaultIconState` (rsrc-форк) — либо синтезировать шаблон. Это отдельная большая задача, а не патч.
+* **Что нужно для полного решения:** (1) вернуть системные приложения в том — это перенос тысяч объектов из исходного образа iOS (`%TEMP%\opencode\ios-root.zip`, 6 ГБ, `ios-root.img.gz.part*`) с **созданием** каталогов и файлов в HFS+ (порт умеет только перезаписывать существующие файлы; вставки в B-дерево каталога нет) и (2) восстановить `DefaultIconState` (rsrc-форк) — либо синтезировать шаблон. Это отдельная большая задача, а не патч.
 * Без риска для тома можно сделать только одно: переписать `IconState.plist` (файл в `/private/var/mobile/Library/SpringBoard/`, вне подписи бандла) — но SpringBoard может перезаписать его сам при следующей загрузке, и починить шаблон в подписанном `SpringBoard.app` нельзя без риска для подписи кода.
 
 **Яркость.** Класс `AppleCLCD` в порту — это `IOMobileFramebuffer`, а **не `IODisplay`**: iOS не имеет ни ползунка яркости, ни сервиса, который ею управляет. Регулировка возможна только через boot-аргумент. Сделано: `a10bl_level=0..255` (патч 0129) — уровень пишется в регистр LM3632 `0x05` при инициализации и при каждом включении подсветки. Полноценный ползунок = реализация `IODisplay::setBrightness` (отдельная задача).
@@ -1478,8 +1494,8 @@ initialises LM3632. `SweetFramebuffer` calls `a10_backlight_set()` on
   now reaches iOS (standard "slide to power off" sheet).  The forced SoC
   shutdown remains available with `a10keys_hold_ms=3000`.
 
-The A10 bring-up lives in `C:\Users\User\iOS-Port`; its consolidated handoff is
-**`C:\Users\User\iOS-Port\STATUS.md`** (read it first). This repo is the build
+The A10 bring-up lives in `<local ios-a10 work tree>`; its consolidated handoff is
+**`<local ios-a10 work tree>\STATUS.md`** (read it first). This repo is the build
 source + CI for it (`a10` branch, pushed to `https://github.com/Salomin297/ios-a10`).
 
 **State (2026-11-09, root image verified, waiting for the microSD): the eMMC
@@ -1487,7 +1503,7 @@ root path works.** Probe15 selected `emmcroot0` / GPT `userdata` (`bdev=1,0`)
 with no `pmap_ttne` panic, then failed where expected:
 `hfs_validateHFSPlusVolumeHeader: unknown volume signature: 20` and
 `hfs_mountfs returned error=22` — `userdata` is not HFS+ yet. Photo:
-`C:\Users\User\iOS-Port\dist\probe15_emmcroot.jpg`. The new 20 GiB HFSX image
+`<local ios-a10 work tree>\dist\probe15_emmcroot.jpg`. The new 20 GiB HFSX image
 with data-volume tweaks is built, downloaded and SHA256-verified; writing it
 into `userdata` needs the microSD and explicit user confirmation.
 
@@ -1509,7 +1525,7 @@ into `userdata` needs the microSD and explicit user confirmation.
 * **New root build `42630593621` (commit `cab3fd6`) is green** (build, verify,
   compress/split, upload). Artifact `ios-root` id `13682161790`:
   zip 6,021,622,129 bytes, sha256 `9CA19060...4FDA4` (matches the GitHub
-  digest); downloaded to `C:\Users\User\AppData\Local\Temp\opencode\ios-root.zip`.
+  digest); downloaded to `%TEMP%\opencode\ios-root.zip`.
   Parts verified against `SHA256SUMS`:
   `part000` 2,147,483,648 `ca05e1ea...a632555a`,
   `part001` 2,147,483,648 `abde9a98...0ac61c42`,
@@ -1565,7 +1581,7 @@ into `userdata` needs the microSD and explicit user confirmation.
 
 **Next action:** insert the microSD (FAT32) and report its drive letter.
 `tools/stage_root_to_sd.py --zip
-C:\Users\User\AppData\Local\Temp\opencode\ios-root.zip --dest <card> --copy
+%TEMP%\opencode\ios-root.zip --dest <card> --copy
 dist\a10_write_root.zip dist\a10_probe16.zip dist\a10_probe17.zip
 dist\a10_restore_boot.zip` extracts the parts straight to `<card>\ios-root`
 (part list/sizes from `SHA256SUMS`) and verifies SHA256 on the card. Then, with

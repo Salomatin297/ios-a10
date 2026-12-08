@@ -8,3 +8,10 @@ shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+# local boot images, payloads and probe bundles are never published
+*.img
+*.bin
+*.zip
+*.raw
+*.log
+*.dmp
