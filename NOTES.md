@@ -2,6 +2,66 @@
 
 ## >>> A10 PORT (Samsung Galaxy A10, SM-A105F) - active work 2026-11-13 <<<
 
+### >>> UPDATE 2026-12-08: Power+VolumeDown reset root cause; 0172 GPU stage 1 <<<
+
+The Power+VolumeDown hardware reset was the pre-0117 kernel, not the PMIC.
+The old ring `dist/logs/cur/a10-sweetlog.bin` shows the chord holding Power
+past the 3 s limit:
+
+```
+A10 KEYS: power held 3000 ms, shutting down
+A10 KEYS: power off requested, trying PSCI SYSTEM_OFF
+A10 KEYS: PSCI SYSTEM_OFF returned -1
+A10 KEYS: PS_HOLD 00005300 -> 00005200
+A10 KEYS: PSCI SYSTEM_RESET returned -1
+A10 KEYS: power off failed, still running
+```
+
+Driving PS_HOLD low cuts the PMIC rails, which matches the observed power
+loss. `0117` sets `A10_POWER_HOLD_MS 0` and logs
+`A10 KEYS: power-key shutdown disabled`; probe97 carries it. The safe-boot ring
+`dist/logs/probe74/a10-sweetlog.bin` shows VolumeDown delivered to iOS as HID
+`0xea` with `sosd`/SpringBoard activity and no shutdown. The iOS power menu
+itself has not been seen yet; no PMIC/ACPM write work is needed for this path.
+
+`0172` (stage 1 of `docs/GPU_BIFROST_PORT.md`) is a 33,778-byte patch. It
+applies to the `18de7e2` tree (base `SweetMali.cpp` sha256 `3A8587...`, git
+blob `e587498`) and produces sha256 `20BFD6E0...`. The earlier `E57E...` value
+was the patched file of the first 0172 draft, not a different base tree; both
+CI source trees contain the same base file. The hardened draft adds four
+lifetime/state fixes before CI: a full GPU reset forgets all AS bindings even
+when the cores do not come back; client free frees the BOs before destroying
+the VM; `boReply` captures the BO fields before dropping its reference; and
+`vm_destroy` drains the queue itself. CI and the device run are pending.
+
+### >>> UPDATE 2026-12-08: 0171 QEMU touch self-test passes; ISA target is ARMv8.0 <<<
+
+CI `48079080096` (`18de7e2`) passed the build, the ARMv8.1 LSE scan and
+all A10 markers. `xnu-kernel-only` is 16,741,176 B, sha256
+`E89EADDECCF9CE3CD1D4B4C38865CFBC0E6299015D349D471971D1E5BAF8B1D8`.
+The 2-core full-RAM payload `work/qemu-0171-2core-final.bin` is
+16,738,800 B and uses the device ADT `work/a10-fullram-4cpu.adt` with
+`cpus=2 sweet_mem4g=1 a10touch_sim=1 a10touch_debug=1 a10touch_ms=50`.
+
+QEMU run `work/qemu-0171-2core-final` (40 s, `--smp 2 --ram-mb 2757
+--tb-size 8 --share-ram --force-low-mem`) reports
+`no_panic_observed`, `paniclog_lines=0` and 251 sweetlog lines. The log
+contains `sweet_mem4g: RAM 0x82000000-0xe8f00000, 9 holes of 158 MiB,
+1488 MiB for the VM`, both ADT CPUs published (`0x100`, `0x0`),
+`A10 TOUCH: ready`, 20 scripted `A10 TOUCH: ev` records and
+`A10 TOUCH: model self-test done, 20 events after 400 polls`; there is
+no I2C/NAK/bus-lost line. As before, the run stops at
+`SWEET CPU: boot logical=0` before `bsd_init`; the touch model starts
+from `SweetHIDTouch::start()` and does not execute A10 GPIO/HSI2C MMIO.
+
+The effective kernel ISA target is ARMv8.0. `0004` still shows
+`-march=armv8.2-a+crypto`, but `0086-a10-4k-user-va.patch` replaces
+that line with plain `-DARM64_BOARD_CONFIG_SWEET` and adds
+`LARGE_MEMORY_DEFINE=... -mcpu=cortex-a53+crypto`; `CFLAGS_ARM64` and
+`SFLAGS_ARM64` expand that define. The CI build log has 1,210 compile
+commands with `-mcpu=cortex-a53+crypto` and zero with `-march=armv8*`,
+so A73/A53 (no LSE) code is what actually gets built.
+
 ### >>> UPDATE 2026-12-08: probe97 log was stale; probe98 built <<<
 
 The 2026-12-07 probe97 image used the short diagnostic cmdline
@@ -24,7 +84,10 @@ fw `ff`, boot status `0x20`, the `0x30` function mask and `0x10` sense-on
 are accepted, and a scripted tap/swipe is fed through the real event
 decoder and SweetHID path. It touches no A10 GPIO/HSI2C MMIO and starts
 from `SweetHIDTouch::start()` because a short QEMU run does not reach
-`bsd_init`/`sweet_emmc_rootdev`.
+`bsd_init`/`sweet_emmc_rootdev`. QEMU reaches this thread with timer
+interrupts still masked, so SIM-mode timed waits are skipped; the model
+runs 400 bounded polls and then parks, instead of hanging on a deadline
+that never fires.
 
 ### >>> UPDATE 2026-11-30: 0168 passes QEMU 1/2/4-core; panic/sweetlog dumps <<<
 

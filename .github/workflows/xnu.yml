@@ -267,6 +267,10 @@ jobs:
           need dxb/xnu/bsd/dev/a10_touch.c 'a10_touch_sim_read' present '0171 model register reads'
           need dxb/xnu/iokit/Kernel/arm/hid/SweetHID.cpp 'a10_touch_qemu_start' present '0171 model started at HID'
           need dxb/xnu/bsd/dev/a10_touch.c 'model self-test done' present '0171 bounded model self-test'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'SweetMaliVM' present '0172 per-client Mali VM'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'MALI_VM_MAX_TABLES' present '0172 per-VM page tables'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'as_forget_all' present '0172 reset clears AS bindings'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'one address space per user client' present '0172 VM/AS header'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1

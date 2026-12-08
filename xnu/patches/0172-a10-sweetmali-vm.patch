@@ -1,0 +1,1100 @@
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index e587498..8b60a4f 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -17,10 +17,16 @@
+  * leaf phys|0x743, TRANSTAB = the bare table PA, TRANSCFG = 0x02000006
+  * (ADRMODE_AARCH64_4K | PTW_MEMATTR_WRITE_BACK), MEMATTR = 0x8d888f88.
+  *
+- * Jobs: one address space (AS0) for every client.  Submits are queued
+- * (selector 17) and run in order by a worker thread, so the CPU builds the
+- * next render pass while the GPU runs the current one; selector 13 is the
+- * synchronous path.  A failing job is hard-stopped and the GPU reset.
++ * Jobs: one address space per user client, bound to a hardware AS on demand
++ * and evicted LRU from idle VMs.  Submits are queued (selector 17) and run
++ * in order by a worker thread, so the CPU builds the next render pass while
++ * the GPU runs the current one; selector 13 is the synchronous path.
++ *
++ * The per-VM address space design (private 4K tables, AS bind/evict,
++ * disable-only-the-faulting-AS containment) is adapted from MappleGPU in
++ * xnu_kernel_mediatek_common (Apple APSL-2.0, ios-sweet additions MIT).
++ * Bifrost job/MMU facts come from Mesa Panfrost (MIT); no Valhall ISA or
++ * GPL code is linked here.
+  */
+ 
+ #include <pexpert/arm64/board_config.h>
+@@ -161,7 +167,6 @@ static const uint16_t a10_g3d_qch[] = {
+ 
+ #define MALI_VA_BASE            0x10000000ull
+ #define MALI_VA_LIMIT           0x1f0000000ull
+-#define MALI_MAX_TABLES         3072
+ #define MALI_TIMEOUT_MS         2000
+ 
+ #define JS_CONFIG_VAL           ((8u << 16) | (3u << 8) | (3u << 12))
+@@ -170,8 +175,6 @@ static vm_offset_t g_gpu, g_pmu, g_top, g_g3d;
+ static uint32_t g_shader, g_tiler, g_l2;
+ static bool g_ready;
+ static IOLock *g_lock;
+-static uint64_t *g_l0;
+-static uint64_t g_l0_pa;
+ static SInt64 g_bo_bytes;
+ static SInt32 g_bo_count;
+ 
+@@ -328,18 +331,75 @@ gpu_cores_on(void)
+ 	return true;
+ }
+ 
+-/* ---- page tables --------------------------------------------------------- */
++/* ---- GPU virtual addresses and page tables -------------------------------- */
++
++/*
++ * 64 KB granules, first fit from the bottom, freed ranges reused.  A bump
++ * pointer would never give VA back: Mesa's bo churn used up the table pool
++ * and every CREATE_BO then failed (a510f, kernel 49).
++ */
++#define VA_GRAN         0x10000ull
++#define VA_SLOTS        ((MALI_VA_LIMIT - MALI_VA_BASE) / VA_GRAN)
++#define EXEC_VA_BASE    0x0f000000ull
++#define EXEC_VA_SIZE    0x01000000ull
++#define EXEC_GRAN       0x4000ull
++#define EXEC_SLOTS      (EXEC_VA_SIZE / EXEC_GRAN)
++
++/*
++ * One GPU address space per user client.  The tables are ordinary kernel
++ * pages, walked by the GPU through their physical addresses; the VM owns its
++ * VA allocators and keeps a hardware AS only while its work is on the GPU.
++ * MALI_VM_MAX_TABLES covers 2 GB of 2 MB-spanned mappings (one L3 table per
++ * 2 MB), far more than the Panfrost VA window ever needs.
++ */
++#define MALI_VM_MAX_TABLES 1024
++
++class SweetMaliVM : public OSObject {
++	OSDeclareDefaultStructors(SweetMaliVM);
++public:
++	SweetMaliVM *nextVM;
++	uint64_t   *l0;
++	uint64_t    l0PA;
++	uint64_t   *tablesVA[MALI_VM_MAX_TABLES];
++	uint64_t    tablesPA[MALI_VM_MAX_TABLES];
++	uint32_t    ntables;
++	int         asSlot;
++	uint32_t    faults;
++	uint64_t    lastUse;
++	bool        inJob;
++	uint64_t    vaBits[VA_SLOTS / 64];
++	uint64_t    vaUsed;
++	uint64_t    execBits[EXEC_SLOTS / 64];
++	uint64_t    execUsed;
++
++	bool init() APPLE_KEXT_OVERRIDE;
++	void free() APPLE_KEXT_OVERRIDE;
++	uint64_t *tableAlloc(uint64_t *pa);
++	uint64_t *tableVA(uint64_t pa);
++	uint64_t *pte(uint64_t va, bool create);
++	uint64_t vaAlloc(uint64_t size);
++	uint64_t vaAllocExec(uint64_t size);
++	void vaFree(uint64_t va, uint64_t size);
++	bool map(uint64_t va, IOMemoryDescriptor *md, uint64_t size);
++	void unmap(uint64_t va, uint64_t size);
++	static SweetMaliVM *create(void);
++};
++
++OSDefineMetaClassAndStructors(SweetMaliVM, OSObject);
+ 
+-static uint64_t *g_tables_va[MALI_MAX_TABLES];
+-static uint64_t g_tables_pa[MALI_MAX_TABLES];
+-static unsigned g_ntables;
++static SweetMaliVM *g_vms;
++static SweetMaliVM *g_as[8];
++static uint64_t g_as_lru;
+ 
+-static uint64_t *
+-table_alloc(uint64_t *pa)
++static void as_flush(SweetMaliVM *vm, uint64_t va, uint64_t size);
++static void vm_destroy(SweetMaliVM *vm);
++
++uint64_t *
++SweetMaliVM::tableAlloc(uint64_t *pa)
+ {
+ 	vm_offset_t page = 0;
+ 
+-	if (g_ntables >= MALI_MAX_TABLES) {
++	if (ntables >= MALI_VM_MAX_TABLES) {
+ 		return NULL;
+ 	}
+ 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE,
+@@ -349,28 +409,28 @@ table_alloc(uint64_t *pa)
+ 	}
+ 	*pa = (uint64_t)kvtophys(page);
+ 	FlushPoC_DcacheRegion(page, PAGE_SIZE);
+-	g_tables_va[g_ntables] = (uint64_t *)page;
+-	g_tables_pa[g_ntables] = *pa;
+-	g_ntables++;
++	tablesVA[ntables] = (uint64_t *)page;
++	tablesPA[ntables] = *pa;
++	ntables++;
+ 	return (uint64_t *)page;
+ }
+ 
+-static uint64_t *
+-table_va(uint64_t pa)
++uint64_t *
++SweetMaliVM::tableVA(uint64_t pa)
+ {
+-	for (unsigned i = 0; i < g_ntables; i++) {
+-		if (g_tables_pa[i] == pa) {
+-			return g_tables_va[i];
++	for (uint32_t i = 0; i < ntables; i++) {
++		if (tablesPA[i] == pa) {
++			return tablesVA[i];
+ 		}
+ 	}
+ 	return NULL;
+ }
+ 
+ /* The leaf entry for va, tables created on the way when create. */
+-static uint64_t *
+-pte(uint64_t va, bool create)
++uint64_t *
++SweetMaliVM::pte(uint64_t va, bool create)
+ {
+-	uint64_t *t = g_l0;
++	uint64_t *t = l0;
+ 	static const unsigned shift[4] = { 39, 30, 21, 12 };
+ 
+ 	for (int lvl = 0; lvl < 3; lvl++) {
+@@ -381,7 +441,7 @@ pte(uint64_t va, bool create)
+ 				return NULL;
+ 			}
+ 			uint64_t npa;
+-			uint64_t *n = table_alloc(&npa);
++			uint64_t *n = tableAlloc(&npa);
+ 			if (n == NULL) {
+ 				return NULL;
+ 			}
+@@ -389,7 +449,7 @@ pte(uint64_t va, bool create)
+ 			dc_civac(&t[idx], 8);
+ 			t = n;
+ 		} else {
+-			t = table_va(e & 0x0000fffffffff000ull);
++			t = tableVA(e & 0x0000fffffffff000ull);
+ 			if (t == NULL) {
+ 				return NULL;
+ 			}
+@@ -398,34 +458,68 @@ pte(uint64_t va, bool create)
+ 	return &t[(va >> 12) & 0x1ff];
+ }
+ 
+-static bool
+-as_wait(void)
++uint64_t
++SweetMaliVM::vaAlloc(uint64_t size)
+ {
+-	return poll(g_gpu, AS(0, AS_STATUS), 1, 0, 100);
++	uint64_t n = (size + VA_GRAN - 1) / VA_GRAN, run = 0;
++
++	for (uint64_t i = 0; i < VA_SLOTS; i++) {
++		run = ((vaBits[i / 64] >> (i % 64)) & 1) ? 0 : run + 1;
++		if (run == n) {
++			uint64_t first = i + 1 - n;
++			for (uint64_t k = first; k <= i; k++) {
++				vaBits[k / 64] |= 1ull << (k % 64);
++			}
++			vaUsed += n;
++			return MALI_VA_BASE + first * VA_GRAN;
++		}
++	}
++	return 0;
+ }
+ 
+-/* panfrost_mmu.c lock_region + operation. */
+-static void
+-as_op(uint64_t va, uint64_t size, uint32_t cmd)
++uint64_t
++SweetMaliVM::vaAllocExec(uint64_t size)
+ {
+-	uint64_t end = va + (size ? size : 1) - 1;
+-	unsigned width = 15;
+-
+-	while (width < 63 && ((va >> width) != (end >> width))) {
+-		width++;
+-	}
+-	uint64_t region = (va & ~((1ull << width) - 1)) | (width - 1);
+-	as_wait();
+-	wr(g_gpu, AS(0, AS_LOCKADDR_LO), (uint32_t)region);
+-	wr(g_gpu, AS(0, AS_LOCKADDR_HI), (uint32_t)(region >> 32));
+-	wr(g_gpu, AS(0, AS_COMMAND), AS_COMMAND_LOCK);
+-	as_wait();
+-	wr(g_gpu, AS(0, AS_COMMAND), cmd);
+-	as_wait();
++	uint64_t n = (size + EXEC_GRAN - 1) / EXEC_GRAN, run = 0;
++
++	for (uint64_t i = 0; i < EXEC_SLOTS; i++) {
++		run = ((execBits[i / 64] >> (i % 64)) & 1) ? 0 : run + 1;
++		if (run == n) {
++			uint64_t first = i + 1 - n;
++			for (uint64_t k = first; k <= i; k++) {
++				execBits[k / 64] |= 1ull << (k % 64);
++			}
++			execUsed += n;
++			return EXEC_VA_BASE + first * EXEC_GRAN;
++		}
++	}
++	return 0;
+ }
+ 
+-static bool
+-gpu_map(uint64_t va, IOMemoryDescriptor *md, uint64_t size)
++void
++SweetMaliVM::vaFree(uint64_t va, uint64_t size)
++{
++	if (va >= EXEC_VA_BASE && va < EXEC_VA_BASE + EXEC_VA_SIZE) {
++		uint64_t first = (va - EXEC_VA_BASE) / EXEC_GRAN;
++		uint64_t n = (size + EXEC_GRAN - 1) / EXEC_GRAN;
++
++		for (uint64_t k = first; k < first + n && k < EXEC_SLOTS; k++) {
++			execBits[k / 64] &= ~(1ull << (k % 64));
++		}
++		execUsed = execUsed > n ? execUsed - n : 0;
++		return;
++	}
++	uint64_t first = (va - MALI_VA_BASE) / VA_GRAN;
++	uint64_t n = (size + VA_GRAN - 1) / VA_GRAN;
++
++	for (uint64_t k = first; k < first + n && k < VA_SLOTS; k++) {
++		vaBits[k / 64] &= ~(1ull << (k % 64));
++	}
++	vaUsed = vaUsed > n ? vaUsed - n : 0;
++}
++
++bool
++SweetMaliVM::map(uint64_t va, IOMemoryDescriptor *md, uint64_t size)
+ {
+ 	for (uint64_t off = 0; off < size; off += 4096) {
+ 		IOByteCount len = 0;
+@@ -438,12 +532,12 @@ gpu_map(uint64_t va, IOMemoryDescriptor *md, uint64_t size)
+ 		*p = (pa & ~0xfffull) | MALI_PTE_LEAF;
+ 		dc_civac(p, 8);
+ 	}
+-	as_op(va, size, AS_COMMAND_FLUSH_PT);
++	as_flush(this, va, size);
+ 	return true;
+ }
+ 
+-static void
+-gpu_unmap(uint64_t va, uint64_t size)
++void
++SweetMaliVM::unmap(uint64_t va, uint64_t size)
+ {
+ 	for (uint64_t off = 0; off < size; off += 4096) {
+ 		uint64_t *p = pte(va + off, false);
+@@ -452,156 +546,261 @@ gpu_unmap(uint64_t va, uint64_t size)
+ 			dc_civac(p, 8);
+ 		}
+ 	}
+-	as_op(va, size, AS_COMMAND_FLUSH_PT);
++	as_flush(this, va, size);
+ }
+ 
+-/*
+- * Point every address space at the new table set.  The loader leaves all
+- * four spaces unmapped (probe81: transtab 0, transcfg 0), and a job slot is
+- * told its space by the low bits of JS_CONFIG, so AS0 alone would be enough
+- * -- but writing all of them costs nothing and removes a class of doubt.
+- */
+-static bool
+-mmu_setup(void)
++bool
++SweetMaliVM::init(void)
+ {
+-	for (unsigned as = 0; as < 8; as++) {
+-		uint32_t base = (uint32_t)(AS(0, 0) + as * 0x40);
++	nextVM = NULL;
++	l0 = NULL;
++	l0PA = 0;
++	ntables = 0;
++	asSlot = -1;
++	faults = 0;
++	lastUse = 0;
++	inJob = false;
++	vaUsed = execUsed = 0;
++	bzero(vaBits, sizeof(vaBits));
++	bzero(execBits, sizeof(execBits));
++	l0 = tableAlloc(&l0PA);
++	return l0 != NULL;
++}
+ 
+-		if (!poll(g_gpu, base + AS_STATUS, 1, 0, 50)) {
+-			continue;
+-		}
+-		wr(g_gpu, base + AS_COMMAND, AS_COMMAND_FLUSH_MEM);
+-		(void)poll(g_gpu, base + AS_STATUS, 1, 0, 50);
+-		wr(g_gpu, base + AS_TRANSTAB_LO, (uint32_t)g_l0_pa);
+-		wr(g_gpu, base + AS_TRANSTAB_HI, (uint32_t)(g_l0_pa >> 32));
+-		wr(g_gpu, base + AS_TRANSCFG_LO, MALI_TRANSCFG);
+-		wr(g_gpu, base + AS_TRANSCFG_HI, 0);
+-		wr(g_gpu, base + AS_MEMATTR_LO, MALI_MEMATTR);
+-		wr(g_gpu, base + AS_MEMATTR_HI, 0);
+-		wr(g_gpu, base + AS_COMMAND, AS_COMMAND_UPDATE);
+-		if (!poll(g_gpu, base + AS_STATUS, 1, 0, 100)) {
+-			IOLog("SWEET MALI: AS%u update timeout, status 0x%x\n",
+-			    as, rd(g_gpu, base + AS_STATUS));
+-			return false;
++void
++SweetMaliVM::free(void)
++{
++	for (uint32_t i = 0; i < ntables; i++) {
++		if (tablesVA[i] != NULL) {
++			kmem_free(kernel_map, (vm_offset_t)tablesVA[i],
++			    PAGE_SIZE);
+ 		}
+ 	}
+-	return true;
++	ntables = 0;
++	OSObject::free();
+ }
+ 
+-/* ---- GPU virtual addresses ----------------------------------------------- */
++SweetMaliVM *
++SweetMaliVM::create(void)
++{
++	SweetMaliVM *vm = OSTypeAlloc(SweetMaliVM);
+ 
+-/*
+- * 64 KB granules, first fit from the bottom, freed ranges reused.  A bump
+- * pointer would never give VA back: Mesa's bo churn used up the table pool
+- * and every CREATE_BO then failed (a510f, kernel 49).
+- */
+-#define VA_GRAN         0x10000ull
+-#define VA_SLOTS        ((MALI_VA_LIMIT - MALI_VA_BASE) / VA_GRAN)
+-static uint64_t g_va_bits[(VA_SLOTS + 63) / 64];
+-static uint64_t g_va_used;
++	if (vm == NULL || !vm->init()) {
++		OSSafeReleaseNULL(vm);
++		return NULL;
++	}
++	IOLockLock(g_lock);
++	vm->nextVM = g_vms;
++	g_vms = vm;
++	IOLockUnlock(g_lock);
++	return vm;
++}
++
++/* ---- hardware address spaces --------------------------------------------- */
+ 
+-static inline bool
+-va_bit(uint64_t i)
++static bool
++as_wait(int as)
+ {
+-	return (g_va_bits[i / 64] >> (i % 64)) & 1;
++	return poll(g_gpu, AS(as, AS_STATUS), 1, 0, 100);
+ }
+ 
+ static void
+-va_set(uint64_t first, uint64_t n, bool on)
++as_command(int as, uint32_t cmd)
+ {
+-	for (uint64_t i = first; i < first + n; i++) {
+-		if (on) {
+-			g_va_bits[i / 64] |= 1ull << (i % 64);
+-		} else {
+-			g_va_bits[i / 64] &= ~(1ull << (i % 64));
+-		}
+-	}
+-	g_va_used = on ? g_va_used + n : g_va_used - n;
++	as_wait(as);
++	wr(g_gpu, AS(as, AS_COMMAND), cmd);
+ }
+ 
+-static uint64_t
+-va_alloc(uint64_t size)
++/* Lock the naturally aligned power-of-two region covering [va, va + size). */
++static void
++as_lock(int as, uint64_t va, uint64_t size)
+ {
+-	uint64_t n = (size + VA_GRAN - 1) / VA_GRAN, run = 0;
++	uint64_t region;
+ 
+-	for (uint64_t i = 0; i < VA_SLOTS; i++) {
+-		if (g_va_bits[i / 64] == ~0ull && i % 64 == 0) {
+-			i += 63;
+-			run = 0;
+-			continue;
+-		}
+-		run = va_bit(i) ? 0 : run + 1;
+-		if (run == n) {
+-			uint64_t first = i + 1 - n;
+-			va_set(first, n, true);
+-			return MALI_VA_BASE + first * VA_GRAN;
++	if (size == 0 || size >= (1ull << 48)) {
++		region = 47;    /* the whole 48-bit space */
++	} else {
++		uint64_t diff = va ^ (va + size - 1);
++		uint32_t width = diff ? 64 - (uint32_t)__builtin_clzll(diff) : 0;
++		if (width < 15) {
++			width = 15;
+ 		}
++		width -= 1;
++		region = (va & ~((1ull << width) - 1)) | width;
+ 	}
+-	return 0;
++	as_wait(as);
++	wr(g_gpu, AS(as, AS_LOCKADDR_LO), (uint32_t)region);
++	wr(g_gpu, AS(as, AS_LOCKADDR_HI), (uint32_t)(region >> 32));
++	as_command(as, AS_COMMAND_LOCK);
++}
++
++static bool
++as_program(int as, SweetMaliVM *vm)
++{
++	/* flush whatever the previous owner left in the GPU caches */
++	as_lock(as, 0, 0);
++	as_command(as, AS_COMMAND_FLUSH_MEM);
++	as_wait(as);
++	wr(g_gpu, AS(as, AS_TRANSTAB_LO), (uint32_t)vm->l0PA);
++	wr(g_gpu, AS(as, AS_TRANSTAB_HI), (uint32_t)(vm->l0PA >> 32));
++	wr(g_gpu, AS(as, AS_MEMATTR_LO), MALI_MEMATTR);
++	wr(g_gpu, AS(as, AS_MEMATTR_HI), 0);
++	wr(g_gpu, AS(as, AS_TRANSCFG_LO), MALI_TRANSCFG);
++	wr(g_gpu, AS(as, AS_TRANSCFG_HI), 0);
++	as_command(as, AS_COMMAND_UPDATE);
++	return as_wait(as);
++}
++
++static void
++as_disable(int as)
++{
++	as_lock(as, 0, 0);
++	as_command(as, AS_COMMAND_FLUSH_MEM);
++	as_wait(as);
++	wr(g_gpu, AS(as, AS_TRANSTAB_LO), 0);
++	wr(g_gpu, AS(as, AS_TRANSTAB_HI), 0);
++	wr(g_gpu, AS(as, AS_MEMATTR_LO), 0);
++	wr(g_gpu, AS(as, AS_MEMATTR_HI), 0);
++	wr(g_gpu, AS(as, AS_TRANSCFG_LO), 1);   /* ADRMODE_UNMAPPED */
++	wr(g_gpu, AS(as, AS_TRANSCFG_HI), 0);
++	as_command(as, AS_COMMAND_UPDATE);
++	as_wait(as);
+ }
+ 
+ /*
+- * Shader code lives in one 16 MiB window at a 16 MiB boundary: the vertex
+- * and fragment programs a draw jumps between must share their upper address
+- * bits (Linux panfrost keeps executable BOs from crossing 16 MiB).
++ * Give the VM a hardware address space: a free one, else the least recently
++ * used idle VM's.  Only the work-loop thread (g_lock) binds, so an AS that is
++ * not inJob is really idle.
+  */
+-#define EXEC_VA_BASE    0x0f000000ull
+-#define EXEC_VA_SIZE    0x01000000ull
+-#define EXEC_GRAN       0x4000ull
+-#define EXEC_SLOTS      (EXEC_VA_SIZE / EXEC_GRAN)
+-static uint64_t g_exec_bits[EXEC_SLOTS / 64];
+-static uint64_t g_exec_used;
++static bool
++as_bind(SweetMaliVM *vm)
++{
++	vm->lastUse = ++g_as_lru;
++	if (vm->asSlot >= 0) {
++		return true;
++	}
++	int pick = -1;
++	for (int i = 0; i < 8; i++) {
++		if (g_as[i] == NULL) {
++			pick = i;
++			break;
++		}
++		if (!g_as[i]->inJob &&
++		    (pick < 0 || g_as[i]->lastUse < g_as[pick]->lastUse)) {
++			pick = i;
++		}
++	}
++	if (pick < 0) {
++		return false;
++	}
++	if (g_as[pick] != NULL) {
++		as_disable(pick);
++		g_as[pick]->asSlot = -1;
++		g_as[pick] = NULL;
++	}
++	if (!as_program(pick, vm)) {
++		return false;
++	}
++	wr(g_gpu, MMU_INT_CLEAR, (1u << pick) | (1u << (16 + pick)));
++	wr(g_gpu, MMU_INT_MASK, rd(g_gpu, MMU_INT_MASK) |
++	    (1u << pick) | (1u << (16 + pick)));
++	g_as[pick] = vm;
++	vm->asSlot = pick;
++	return true;
++}
+ 
+-static uint64_t
+-va_alloc_exec(uint64_t size)
++static void
++as_unbind(SweetMaliVM *vm)
+ {
+-	uint64_t n = (size + EXEC_GRAN - 1) / EXEC_GRAN, run = 0;
++	int as = vm->asSlot;
+ 
+-	for (uint64_t i = 0; i < EXEC_SLOTS; i++) {
+-		run = ((g_exec_bits[i / 64] >> (i % 64)) & 1) ? 0 : run + 1;
+-		if (run == n) {
+-			uint64_t first = i + 1 - n;
+-			for (uint64_t k = first; k <= i; k++) {
+-				g_exec_bits[k / 64] |= 1ull << (k % 64);
+-			}
+-			g_exec_used += n;
+-			return EXEC_VA_BASE + first * EXEC_GRAN;
++	if (as < 0) {
++		return;
++	}
++	as_disable(as);
++	wr(g_gpu, MMU_INT_CLEAR, (1u << as) | (1u << (16 + as)));
++	wr(g_gpu, MMU_INT_MASK, rd(g_gpu, MMU_INT_MASK) &
++	    ~((1u << as) | (1u << (16 + as))));
++	g_as[as] = NULL;
++	vm->asSlot = -1;
++}
++
++/* A GPU reset leaves every AS unmapped; remember that in the VM state. */
++static void
++as_forget_all(void)
++{
++	for (int i = 0; i < 8; i++) {
++		if (g_as[i] != NULL) {
++			g_as[i]->asSlot = -1;
++			g_as[i] = NULL;
+ 		}
+ 	}
+-	return 0;
++	wr(g_gpu, MMU_INT_MASK, 0);
++	wr(g_gpu, MMU_INT_CLEAR, 0xffffffffu);
+ }
+ 
+ static void
+-va_free(uint64_t va, uint64_t size)
++as_flush(SweetMaliVM *vm, uint64_t va, uint64_t size)
+ {
+-	if (va >= EXEC_VA_BASE && va < EXEC_VA_BASE + EXEC_VA_SIZE) {
+-		uint64_t first = (va - EXEC_VA_BASE) / EXEC_GRAN;
+-		uint64_t n = (size + EXEC_GRAN - 1) / EXEC_GRAN;
++	int as = vm->asSlot;
+ 
+-		for (uint64_t k = first; k < first + n; k++) {
+-			g_exec_bits[k / 64] &= ~(1ull << (k % 64));
+-		}
+-		g_exec_used -= n;
++	if (as < 0 || !g_ready) {
++		return;         /* binding the AS later flushes everything */
++	}
++	as_lock(as, va, size);
++	as_command(as, AS_COMMAND_FLUSH_PT);
++	as_wait(as);
++}
++
++/* Drain the queue, unbind and drop the caller's reference. */
++static void
++vm_destroy(SweetMaliVM *vm)
++{
++	if (vm == NULL) {
+ 		return;
+ 	}
+-	va_set((va - MALI_VA_BASE) / VA_GRAN, (size + VA_GRAN - 1) / VA_GRAN,
+-	    false);
++	mali_queue_idle();
++	IOLockLock(g_lock);
++	as_unbind(vm);
++	for (SweetMaliVM **pp = &g_vms; *pp != NULL; pp = &(*pp)->nextVM) {
++		if (*pp == vm) {
++			*pp = vm->nextVM;
++			break;
++		}
++	}
++	vm->nextVM = NULL;
++	IOLockUnlock(g_lock);
++	vm->release();
+ }
+ 
+ /* ---- jobs ---------------------------------------------------------------- */
+ 
+ static uint32_t g_jobs, g_faults;
+ 
+-/* Run one job chain to completion. Lock held. Returns 0 or an error code. */
++/* Run one job chain on vm to completion. Lock held. */
++static uint32_t g_bind_failures;
++
+ static IOReturn
+-gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
++gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
++    uint64_t *us_out)
+ {
+ 	unsigned js = (req & 1) ? 0 : 1;        /* PANFROST_JD_REQ_FS -> slot 0 */
+ 	uint32_t done = 1u << js, err = 1u << (16 + js);
+-	uint64_t t0 = mach_absolute_time();
++	uint64_t t0;
++
++	if (vm == NULL || !as_bind(vm)) {
++		if (g_bind_failures++ < 10) {
++			IOLog("SWEET MALI: no address space for job 0x%llx\n",
++			    jc);
++		}
++		return kIOReturnNoResources;
++	}
++	int as = vm->asSlot;
++	uint32_t as_fault = 1u << as, as_bus = 1u << (16 + as);
+ 
++	t0 = mach_absolute_time();
+ 	wr(g_gpu, JOB_INT_CLEAR, done | err);
+-	wr(g_gpu, MMU_INT_CLEAR, 1);
++	wr(g_gpu, MMU_INT_CLEAR, as_fault | as_bus);
+ 	/*
+ 	 * Mesa wrote the job descriptors (and shader code compiled at draw
+ 	 * time) through write-combined mappings on this CPU: drain them
+@@ -612,8 +811,9 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+ 	wr(g_gpu, JS(js, JS_HEAD_NEXT) + 4, (uint32_t)(jc >> 32));
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT), g_shader);
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT) + 4, 0);
+-	wr(g_gpu, JS(js, JS_CONFIG_NEXT), JS_CONFIG_VAL);
++	wr(g_gpu, JS(js, JS_CONFIG_NEXT), JS_CONFIG_VAL | (uint32_t)as);
+ 	wr(g_gpu, JS(js, JS_COMMAND_NEXT), 1);
++	vm->inJob = true;
+ 
+ 	uint32_t raw = 0, mmu = 0;
+ 	uint64_t deadline;
+@@ -622,8 +822,8 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+ 	deadline += t0;
+ 	for (int spin = 0;; spin++) {
+ 		raw = rd(g_gpu, JOB_INT_RAWSTAT);
+-		mmu = rd(g_gpu, MMU_INT_RAWSTAT);
+-		if ((raw & (done | err)) || (mmu & 1) ||
++		mmu = rd(g_gpu, MMU_INT_RAWSTAT) & (as_fault | as_bus);
++		if ((raw & (done | err)) || mmu ||
+ 		    mach_absolute_time() > deadline) {
+ 			break;
+ 		}
+@@ -636,11 +836,12 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+ 	uint64_t ns = 0;
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	uint32_t status = rd(g_gpu, JS(js, JS_STATUS));
++	vm->inJob = false;
+ 	if (us_out) {
+ 		*us_out = ns / 1000;
+ 	}
+ 	g_jobs++;
+-	if ((raw & done) && !(raw & err) && !(mmu & 1)) {
++	if ((raw & done) && !(raw & err) && !mmu) {
+ 		wr(g_gpu, JOB_INT_CLEAR, done);
+ 		if (status_out) {
+ 			*status_out = 1;
+@@ -649,22 +850,42 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+ 	}
+ 	g_faults++;
+ 	if (g_faults <= 100) {
+-		IOLog("SWEET MALI: job 0x%llx js%u %s: irq 0x%x mmu 0x%x "
+-		    "status 0x%x head 0x%x | AS0 fault 0x%x at 0x%x%08x "
+-		    "(%llu us)\n", jc, js,
+-		    (raw & err) ? "error" : (mmu & 1) ? "MMU fault" : "TIMEOUT",
++		IOLog("SWEET MALI: job 0x%llx js%u AS%d %s: irq 0x%x mmu 0x%x "
++		    "status 0x%x head 0x%x | fault 0x%x at 0x%x%08x "
++		    "(%llu us)\n", jc, js, as,
++		    (raw & err) ? "error" : mmu ? "MMU fault" : "TIMEOUT",
+ 		    raw, mmu, status, rd(g_gpu, JS(js, JS_HEAD)),
+-		    rd(g_gpu, AS(0, AS_FAULTSTATUS)),
+-		    rd(g_gpu, AS(0, AS_FAULTADDRESS_HI)),
+-		    rd(g_gpu, AS(0, AS_FAULTADDRESS_LO)), ns / 1000);
++		    rd(g_gpu, AS(as, AS_FAULTSTATUS)),
++		    rd(g_gpu, AS(as, AS_FAULTADDRESS_HI)),
++		    rd(g_gpu, AS(as, AS_FAULTADDRESS_LO)), ns / 1000);
+ 	}
+ 	if (status_out) {
+ 		*status_out = status ? status : 0xffff;
+ 	}
+ 	wr(g_gpu, JS(js, JS_COMMAND), 3);               /* HARD_STOP */
+ 	IOSleep(1);
+-	if (gpu_reset() && gpu_cores_on() && mmu_setup()) {
+-		/* ready for the next job */
++	if (mmu) {
++		/*
++		 * The job failed; the GPU did not.  Kill only this VM's
++		 * address space: the slot is unbound and masked, the next
++		 * submit reprograms one, and every other client keeps its
++		 * GPU.  A full reset here would lose all their work.
++		 */
++		wr(g_gpu, MMU_INT_CLEAR, as_fault | as_bus);
++		as_disable(as);
++		wr(g_gpu, MMU_INT_MASK, rd(g_gpu, MMU_INT_MASK) &
++		    ~(as_fault | as_bus));
++		g_as[as] = NULL;
++		vm->asSlot = -1;
++		vm->faults++;
++		return kIOReturnIOError;
++	}
++	if (gpu_reset()) {
++		/* The reset unmapped every AS, even if the cores do not come back. */
++		as_forget_all();
++		if (!gpu_cores_on()) {
++			IOLog("SWEET MALI: GPU cores did not power up after reset\n");
++		}
+ 	}
+ 	return kIOReturnIOError;
+ }
+@@ -679,6 +900,7 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+ 
+ static IOLock *g_qlock;
+ static struct {
++	SweetMaliVM *vm;
+ 	uint64_t jc;
+ 	uint32_t req;
+ } g_q[MALI_QLEN];
+@@ -696,6 +918,7 @@ mali_queue_worker(__unused void *arg, __unused int wres)
+ 			IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
+ 		}
+ 		uint64_t seq = g_q_done + 1;
++		SweetMaliVM *vm = g_q[seq % MALI_QLEN].vm;
+ 		uint64_t jc = g_q[seq % MALI_QLEN].jc;
+ 		uint32_t req = g_q[seq % MALI_QLEN].req;
+ 		IOLockUnlock(g_qlock);
+@@ -703,8 +926,9 @@ mali_queue_worker(__unused void *arg, __unused int wres)
+ 		uint32_t status = 0;
+ 		uint64_t us = 0;
+ 		IOLockLock(g_lock);
+-		IOReturn r = gpu_run(jc, req, &status, &us);
++		IOReturn r = gpu_run(vm, jc, req, &status, &us);
+ 		IOLockUnlock(g_lock);
++		vm->release();
+ 
+ 		IOLockLock(g_qlock);
+ 		g_q_done = seq;
+@@ -738,9 +962,9 @@ mali_queue_worker(__unused void *arg, __unused int wres)
+ }
+ 
+ static uint64_t
+-mali_queue_submit(uint64_t jc, uint32_t req)
++mali_queue_submit(SweetMaliVM *vm, uint64_t jc, uint32_t req)
+ {
+-	if (!g_q_on) {
++	if (!g_q_on || vm == NULL) {
+ 		return 0;
+ 	}
+ 	IOLockLock(g_qlock);
+@@ -748,6 +972,8 @@ mali_queue_submit(uint64_t jc, uint32_t req)
+ 		IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
+ 	}
+ 	uint64_t seq = ++g_q_submitted;
++	vm->retain();           /* the worker drops it after the job */
++	g_q[seq % MALI_QLEN].vm = vm;
+ 	g_q[seq % MALI_QLEN].jc = jc;
+ 	g_q[seq % MALI_QLEN].req = req;
+ 	IOLockWakeup(g_qlock, &g_q_submitted, false);
+@@ -830,6 +1056,7 @@ mali_queue_start(void)
+ class SweetMaliBO : public OSObject {
+ 	OSDeclareDefaultStructors(SweetMaliBO);
+ public:
++	SweetMaliVM        *vm;
+ 	IOMemoryDescriptor *md;
+ 	IOMemoryMap        *userMap;
+ 	SweetSurface       *surface;
+@@ -837,7 +1064,7 @@ public:
+ 	bool                owned;
+ 	bool init() APPLE_KEXT_OVERRIDE
+ 	{
+-		md = NULL; userMap = NULL; surface = NULL;
++		vm = NULL; md = NULL; userMap = NULL; surface = NULL;
+ 		gpuVA = size = vaSize = 0; owned = false;
+ 		return OSObject::init();
+ 	}
+@@ -849,11 +1076,11 @@ OSDefineMetaClassAndStructors(SweetMaliBO, OSObject);
+ void
+ SweetMaliBO::free()
+ {
+-	if (gpuVA != 0) {
++	if (gpuVA != 0 && vm != NULL) {
+ 		mali_queue_idle();
+ 		IOLockLock(g_lock);
+-		gpu_unmap(gpuVA, size);
+-		va_free(gpuVA, vaSize ? vaSize : size);
++		vm->unmap(gpuVA, size);
++		vm->vaFree(gpuVA, vaSize ? vaSize : size);
+ 		IOLockUnlock(g_lock);
+ 	}
+ 	if (owned) {
+@@ -863,13 +1090,14 @@ SweetMaliBO::free()
+ 	OSSafeReleaseNULL(userMap);
+ 	OSSafeReleaseNULL(md);
+ 	OSSafeReleaseNULL(surface);
++	OSSafeReleaseNULL(vm);
+ 	OSObject::free();
+ }
+ 
+ /* GPU-map md (size rounded to 4 KB) and map it into task. */
+ static SweetMaliBO *
+-bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
+-    bool exec)
++bo_make(SweetMaliVM *vm, IOMemoryDescriptor *md, uint64_t size, task_t task,
++    IOOptionBits cache, bool exec)
+ {
+ 	SweetMaliBO *bo = OSTypeAlloc(SweetMaliBO);
+ 
+@@ -877,23 +1105,25 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
+ 		OSSafeReleaseNULL(bo);
+ 		return NULL;
+ 	}
++	vm->retain();
++	bo->vm = vm;
+ 	bo->md = md;
+ 	md->retain();
+ 	bo->size = (size + 4095) & ~4095ull;
+ 	IOLockLock(g_lock);
+-	uint64_t va = exec ? va_alloc_exec(bo->size) : 0;
++	uint64_t va = exec ? vm->vaAllocExec(bo->size) : 0;
+ 	bo->vaSize = bo->size;
+ 	if (va == 0) {
+ 		/* An unmapped 64 KB guard after each ordinary bo. */
+ 		bo->vaSize = bo->size + VA_GRAN;
+-		va = va_alloc(bo->vaSize);
++		va = vm->vaAlloc(bo->vaSize);
+ 	}
+-	bool ok = va != 0 && gpu_map(va, md, bo->size);
++	bool ok = va != 0 && vm->map(va, md, bo->size);
+ 	if (ok) {
+ 		bo->gpuVA = va;
+ 	} else if (va != 0) {
+-		gpu_unmap(va, bo->size);
+-		va_free(va, bo->vaSize);
++		vm->unmap(va, bo->size);
++		vm->vaFree(va, bo->vaSize);
+ 	}
+ 	if (!ok) {
+ 		static unsigned logged;
+@@ -901,7 +1131,7 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
+ 			IOLog("SWEET MALI: no GPU mapping for %llu bytes: %s, "
+ 			    "VA in use %llu MB, %u tables\n", bo->size,
+ 			    va == 0 ? "VA full" : "page tables full",
+-			    g_va_used * VA_GRAN >> 20, g_ntables);
++			    vm->vaUsed * VA_GRAN >> 20, vm->ntables);
+ 		}
+ 	}
+ 	IOLockUnlock(g_lock);
+@@ -918,7 +1148,7 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
+ }
+ 
+ static SweetMaliBO *
+-bo_new(uint64_t size, task_t task, bool exec)
++bo_new(SweetMaliVM *vm, uint64_t size, task_t task, bool exec)
+ {
+ 	if (size == 0 || size > (256ull << 20)) {
+ 		return NULL;
+@@ -932,7 +1162,8 @@ bo_new(uint64_t size, task_t task, bool exec)
+ 	}
+ 	bzero(md->getBytesNoCopy(), size);
+ 	dc_civac(md->getBytesNoCopy(), size);
+-	SweetMaliBO *bo = bo_make(md, size, task, kIOMapWriteCombineCache, exec);
++	SweetMaliBO *bo = bo_make(vm, md, size, task,
++	    kIOMapWriteCombineCache, exec);
+ 	md->release();
+ 	if (bo != NULL) {
+ 		bo->owned = true;
+@@ -952,10 +1183,12 @@ bo_new(uint64_t size, task_t task, bool exec)
+ static void
+ mali_selftest(void)
+ {
+-	SweetMaliBO *bo = bo_new(16384, NULL, true);
++	SweetMaliVM *vm = SweetMaliVM::create();
++	SweetMaliBO *bo = vm != NULL ? bo_new(vm, 16384, NULL, true) : NULL;
+ 
+ 	if (bo == NULL) {
+ 		IOLog("SWEET MALI: self-test: no BO\n");
++		vm_destroy(vm);
+ 		return;
+ 	}
+ 	uint8_t *mem = (uint8_t *)OSDynamicCast(IOBufferMemoryDescriptor,
+@@ -974,16 +1207,17 @@ mali_selftest(void)
+ 	uint32_t status = 0;
+ 	uint64_t us = 0;
+ 	IOLockLock(g_lock);
+-	IOReturn r = gpu_run(bo->gpuVA, 0, &status, &us);
++	IOReturn r = gpu_run(vm, bo->gpuVA, 0, &status, &us);
+ 	IOLockUnlock(g_lock);
+ 	dc_civac(mem, 16384);
+ 	uint32_t got = *(uint32_t *)(void *)(mem + 0x800);
+-	IOLog("SWEET MALI: self-test job at gpu 0x%llx: 0x%x in %llu us, "
+-	    "header 0x%x, word 0x%08x -> %s\n", bo->gpuVA, (unsigned)r, us, w[0],
+-	    got,
++	IOLog("SWEET MALI: self-test job at gpu 0x%llx AS%d: 0x%x in %llu us, "
++	    "header 0x%x, word 0x%08x -> %s\n", bo->gpuVA, vm->asSlot,
++	    (unsigned)r, us, w[0], got,
+ 	    (r == kIOReturnSuccess && got == value) ? "THE GPU RAN IT" :
+ 	    "FAILED");
+ 	bo->release();
++	vm_destroy(vm);
+ }
+ 
+ /* ---- user client --------------------------------------------------------- */
+@@ -1003,8 +1237,9 @@ static const uint32_t mali_param_reg[] = {
+ 
+ class SweetMaliUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(SweetMaliUserClient);
+-	task_t   fTask;
+-	OSArray *fBOs;
++	task_t        fTask;
++	OSArray      *fBOs;
++	SweetMaliVM  *fVM;
+ 	IOReturn boReply(SweetMaliBO *bo, IOExternalMethodArguments *args);
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID,
+@@ -1026,15 +1261,24 @@ SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID,
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	fVM = NULL;
++	fBOs = NULL;
++	fVM = SweetMaliVM::create();
+ 	fBOs = OSArray::withCapacity(64);
+-	return fBOs != NULL;
++	return fVM != NULL && fBOs != NULL;
+ }
+ 
+ IOReturn
+ SweetMaliUserClient::clientClose(void)
+ {
+-	if (fBOs != NULL) {
+-		fBOs->flushCollection();
++	if (fVM != NULL) {
++		mali_queue_idle();
++		/* BO frees drop the VM only after the queue is quiet. */
++		if (fBOs != NULL) {
++			fBOs->flushCollection();
++		}
++		vm_destroy(fVM);
++		fVM = NULL;
+ 	}
+ 	terminate();
+ 	return kIOReturnSuccess;
+@@ -1043,6 +1287,15 @@ SweetMaliUserClient::clientClose(void)
+ void
+ SweetMaliUserClient::free(void)
+ {
++	if (fVM != NULL) {
++		mali_queue_idle();
++		/* BO frees drop the VM only after the queue is quiet. */
++		if (fBOs != NULL) {
++			fBOs->flushCollection();
++		}
++		vm_destroy(fVM);
++		fVM = NULL;
++	}
+ 	OSSafeReleaseNULL(fBOs);
+ 	IOUserClient::free();
+ }
+@@ -1053,6 +1306,10 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
+ 	if (bo == NULL) {
+ 		return kIOReturnNoMemory;
+ 	}
++	if (args->scalarOutputCount < 4) {
++		bo->release();
++		return kIOReturnBadArgument;
++	}
+ 	/* handle = slot + 1; freed slots are reused (OSArray holds the BO) */
+ 	unsigned slot = fBOs->getCount();
+ 	for (unsigned i = 0; i < fBOs->getCount(); i++) {
+@@ -1063,17 +1320,19 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
+ 	}
+ 	if (slot < fBOs->getCount()) {
+ 		fBOs->replaceObject(slot, bo);
+-	} else {
+-		fBOs->setObject(bo);
++	} else if (!fBOs->setObject(bo)) {
++		bo->release();
++		return kIOReturnNoMemory;
+ 	}
++	/* The array owns bo now; read its fields before dropping our reference. */
++	uint64_t gpuVA = bo->gpuVA;
++	uint64_t userAddr = bo->userMap ? bo->userMap->getAddress() : 0;
++	uint64_t size = bo->size;
+ 	bo->release();
+-	if (args->scalarOutputCount < 4) {
+-		return kIOReturnBadArgument;
+-	}
+ 	args->scalarOutput[0] = slot + 1;
+-	args->scalarOutput[1] = bo->gpuVA;
+-	args->scalarOutput[2] = bo->userMap ? bo->userMap->getAddress() : 0;
+-	args->scalarOutput[3] = bo->size;
++	args->scalarOutput[1] = gpuVA;
++	args->scalarOutput[2] = userAddr;
++	args->scalarOutput[3] = size;
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -1082,7 +1341,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+     IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
+     void *)
+ {
+-	if (!g_ready) {
++	if (!g_ready || fVM == NULL) {
+ 		return kIOReturnNotReady;
+ 	}
+ 	const uint64_t *in = args->scalarInput;
+@@ -1094,7 +1353,8 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+ 			return kIOReturnBadArgument;
+ 		}
+ 		/* flags bit 0: PANFROST_BO_NOEXEC -> not executable */
+-		return boReply(bo_new(in[0], fTask, (in[1] & 1) == 0), args);
++		return boReply(bo_new(fVM, in[0], fTask, (in[1] & 1) == 0),
++		    args);
+ 	case 11: {                                      /* BO_FREE */
+ 		if (nin < 1 || in[0] == 0 || in[0] > fBOs->getCount()) {
+ 			return kIOReturnBadArgument;
+@@ -1114,7 +1374,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+ 			OSSafeReleaseNULL(s);
+ 			return kIOReturnNotFound;
+ 		}
+-		SweetMaliBO *bo = bo_make(s->memory, s->memory->getLength(),
++		SweetMaliBO *bo = bo_make(fVM, s->memory, s->memory->getLength(),
+ 		    fTask, kIOMapWriteCombineCache, false);
+ 		if (bo != NULL) {
+ 			bo->surface = s;
+@@ -1131,7 +1391,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+ 		uint64_t us = 0;
+ 		mali_queue_idle();
+ 		IOLockLock(g_lock);
+-		IOReturn r = gpu_run(in[0], (uint32_t)in[1], &status, &us);
++		IOReturn r = gpu_run(fVM, in[0], (uint32_t)in[1], &status, &us);
+ 		IOLockUnlock(g_lock);
+ 		args->scalarOutput[0] = status;
+ 		args->scalarOutput[1] = us;
+@@ -1143,7 +1403,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+ 		}
+ 		/* Drain this CPU's write-combined stores first. */
+ 		__asm__ volatile ("dsb sy" : : : "memory");
+-		uint64_t seq = mali_queue_submit(in[0], (uint32_t)in[1]);
++		uint64_t seq = mali_queue_submit(fVM, in[0], (uint32_t)in[1]);
+ 		if (seq == 0) {
+ 			return kIOReturnUnsupported;
+ 		}
+@@ -1274,10 +1534,6 @@ mali_init(void)
+ 		    rd(g_gpu, GPU_ID));
+ 		return false;
+ 	}
+-	g_l0 = table_alloc(&g_l0_pa);
+-	if (g_l0 == NULL) {
+-		return false;
+-	}
+ 	if (!gpu_reset()) {
+ 		return false;
+ 	}
+@@ -1285,12 +1541,9 @@ mali_init(void)
+ 		IOLog("SWEET MALI: cores did not power up\n");
+ 		return false;
+ 	}
+-	if (!mmu_setup()) {
+-		return false;
+-	}
+ 	IOLog("SWEET MALI: Mali-G71 GPU_ID 0x%08x shader 0x%x tiler 0x%x "
+-	    "l2 0x%x, AS0 table 0x%llx\n", rd(g_gpu, GPU_ID), g_shader,
+-	    g_tiler, g_l2, g_l0_pa);
++	    "l2 0x%x, per-VM address spaces\n", rd(g_gpu, GPU_ID), g_shader,
++	    g_tiler, g_l2);
+ 	return true;
+ }
+ 
