@@ -24,9 +24,9 @@ loss. `0117` sets `A10_POWER_HOLD_MS 0` and logs
 `0xea` with `sosd`/SpringBoard activity and no shutdown. The iOS power menu
 itself has not been seen yet; no PMIC/ACPM write work is needed for this path.
 
-`0172` (stage 1 of `docs/GPU_BIFROST_PORT.md`) is a 33,778-byte patch. It
+`0172` (stage 1 of `docs/GPU_BIFROST_PORT.md`) is a 33,814-byte patch. It
 applies to the `18de7e2` tree (base `SweetMali.cpp` sha256 `3A8587...`, git
-blob `e587498`) and produces sha256 `20BFD6E0...`. The earlier `E57E...` value
+blob `e587498`) and produces sha256 `2CF63468...`. The earlier `E57E...` value
 was the patched file of the first 0172 draft, not a different base tree; both
 CI source trees contain the same base file. The hardened draft adds four
 lifetime/state fixes before CI: a full GPU reset forgets all AS bindings even
