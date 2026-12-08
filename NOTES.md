@@ -18,6 +18,14 @@ ZIP 6,111,395 B `BB7EC1...`. `check_payload.py`/`check_bootimg.py` pass
 (`0x82000000 + 0x66F00000`, CPUs `0x100,0x0`). Device flash/test pending;
 only `boot` may be written.
 
+0171 adds a QEMU stand for touch. `a10touch_sim=1` selects an in-kernel
+sec_ts model instead of GPC2 bit-bang/HSI2C: device ID `53 45 7a 70 00`,
+fw `ff`, boot status `0x20`, the `0x30` function mask and `0x10` sense-on
+are accepted, and a scripted tap/swipe is fed through the real event
+decoder and SweetHID path. It touches no A10 GPIO/HSI2C MMIO and starts
+from `SweetHIDTouch::start()` because a short QEMU run does not reach
+`bsd_init`/`sweet_emmc_rootdev`.
+
 ### >>> UPDATE 2026-11-30: 0168 passes QEMU 1/2/4-core; panic/sweetlog dumps <<<
 
 **0168 is compiled (CI `46043627792`, success) and now executed in QEMU.**

@@ -261,6 +261,10 @@ jobs:
           need dxb/xnu/bsd/dev/a10_touch.c 'a10_touch_hsi2c_message' present '0169 HSI2C transport'
           need dxb/xnu/bsd/dev/a10_touch.c 'a10touch_bus' present '0169 transport boot arg'
           need dxb/xnu/bsd/dev/a10_touch.c '(unsigned)len >= sizeof(buf)' present '0170 touch command buffer bound'
+          need dxb/xnu/bsd/dev/a10_touch.c 'a10_touch_qemu_start' present '0171 QEMU touch entry point'
+          need dxb/xnu/bsd/dev/a10_touch.c 'A10_TOUCH_BUS_SIM' present '0171 in-kernel sec_ts model'
+          need dxb/xnu/bsd/dev/a10_touch.c 'a10_touch_sim_read' present '0171 model register reads'
+          need dxb/xnu/iokit/Kernel/arm/hid/SweetHID.cpp 'a10_touch_qemu_start' present '0171 model started at HID'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
