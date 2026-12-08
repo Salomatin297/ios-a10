@@ -24,11 +24,11 @@ loss. `0117` sets `A10_POWER_HOLD_MS 0` and logs
 `0xea` with `sosd`/SpringBoard activity and no shutdown. The iOS power menu
 itself has not been seen yet; no PMIC/ACPM write work is needed for this path.
 
-`0172` (stage 1 of `docs/GPU_BIFROST_PORT.md`) is a 34,616-byte patch
-(sha256 `84951B7E32CAA2A5469DBF2CDA097DBDD3ADC1B273DBDD9FF1C44394B285F405`).
+`0172` (stage 1 of `docs/GPU_BIFROST_PORT.md`) is a 34,617-byte patch
+(sha256 `8F424904D2EEFCBADE5920F7941BE96CFC263471E97353157019ECC82CC5C091`).
 It applies to the latest tree (base `SweetMali.cpp` sha256 `3A8587...`, git
 blob `e587498`) and produces sha256
-`398780DEFD2D1FC5883DE8DE934587BA55CA282D883C6CA19AAB93A4072EB187`. The
+`7DC9327B466E0DA66F45A6BEAC98A59E0E72D0B9C1137E17751D88472F66909D`. The
 earlier `E57E...` value was the patched file of the first 0172 draft, not a
 different base tree; both CI source trees contain the same base file.
 
@@ -37,7 +37,9 @@ CI run `48142458776` failed at the compile-time check
 rejects a larger object, and the inline `tablesVA[1024]`/`tablesPA[1024]` plus
 the VA bitmap made the VM ~32 KB. v3 moves the two table arrays and `vaBits`
 to `IOMalloc` pools (freed in `SweetMaliVM::free()`); `execBits[16]` stays
-inline and the object is now well under 16 KB. The hardened draft also keeps
+inline and the object is now well under 16 KB. The first v3 push
+(`cef5515`) then failed on the flattened pointer type (`uint64_t` instead of
+`uint64_t **` for `tablesVA`); that is corrected in this patch. The hardened draft also keeps
 the four lifetime/state fixes: a full GPU reset forgets all AS bindings even
 when the cores do not come back; client free frees the BOs before destroying
 the VM; `boReply` captures the BO fields before dropping its reference; and

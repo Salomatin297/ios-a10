@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
-index e587498..98d4618 100644
+index e587498..e639c70 100644
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
 @@ -17,10 +17,16 @@
@@ -74,8 +74,8 @@ index e587498..98d4618 100644
 +	SweetMaliVM *nextVM;
 +	uint64_t   *l0;
 +	uint64_t    l0PA;
-+	/* Pools are IOMalloc'd: the OSObject limit is 16 KB, the pools are 32. */
-+	uint64_t   *tablesVA;
++	/* Pools are IOMalloc'd: the OSObject limit is 16 KB, the pools are 20. */
++	uint64_t  **tablesVA;
 +	uint64_t   *tablesPA;
 +	uint32_t    ntables;
 +	int         asSlot;
@@ -327,7 +327,7 @@ index e587498..98d4618 100644
 +	vaBits = NULL;
 +	vaUsed = execUsed = 0;
 +	bzero(execBits, sizeof(execBits));
-+	tablesVA = (uint64_t *)IOMalloc(tablesSize);
++	tablesVA = (uint64_t **)IOMalloc(tablesSize);
 +	tablesPA = (uint64_t *)IOMalloc(tablesSize);
 +	vaBits = (uint64_t *)IOMalloc(vaSize);
 +	if (tablesVA == NULL || tablesPA == NULL || vaBits == NULL) {
