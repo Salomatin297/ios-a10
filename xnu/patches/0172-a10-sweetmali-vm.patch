@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
-index e587498..40d4c26 100644
+index e587498..98d4618 100644
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
 @@ -17,10 +17,16 @@
@@ -40,7 +40,7 @@ index e587498..40d4c26 100644
  static SInt64 g_bo_bytes;
  static SInt32 g_bo_count;
  
-@@ -328,18 +331,76 @@ gpu_cores_on(void)
+@@ -328,18 +331,77 @@ gpu_cores_on(void)
  	return true;
  }
  
@@ -74,14 +74,15 @@ index e587498..40d4c26 100644
 +	SweetMaliVM *nextVM;
 +	uint64_t   *l0;
 +	uint64_t    l0PA;
-+	uint64_t   *tablesVA[MALI_VM_MAX_TABLES];
-+	uint64_t    tablesPA[MALI_VM_MAX_TABLES];
++	/* Pools are IOMalloc'd: the OSObject limit is 16 KB, the pools are 32. */
++	uint64_t   *tablesVA;
++	uint64_t   *tablesPA;
 +	uint32_t    ntables;
 +	int         asSlot;
 +	uint32_t    faults;
 +	uint64_t    lastUse;
 +	bool        inJob;
-+	uint64_t    vaBits[VA_SLOTS / 64];
++	uint64_t   *vaBits;
 +	uint64_t    vaUsed;
 +	uint64_t    execBits[EXEC_SLOTS / 64];
 +	uint64_t    execUsed;
@@ -124,7 +125,7 @@ index e587498..40d4c26 100644
  		return NULL;
  	}
  	if (kmem_alloc(kernel_map, &page, PAGE_SIZE,
-@@ -349,28 +410,28 @@ table_alloc(uint64_t *pa)
+@@ -349,28 +411,28 @@ table_alloc(uint64_t *pa)
  	}
  	*pa = (uint64_t)kvtophys(page);
  	FlushPoC_DcacheRegion(page, PAGE_SIZE);
@@ -164,7 +165,7 @@ index e587498..40d4c26 100644
  	static const unsigned shift[4] = { 39, 30, 21, 12 };
  
  	for (int lvl = 0; lvl < 3; lvl++) {
-@@ -381,7 +442,7 @@ pte(uint64_t va, bool create)
+@@ -381,7 +443,7 @@ pte(uint64_t va, bool create)
  				return NULL;
  			}
  			uint64_t npa;
@@ -173,7 +174,7 @@ index e587498..40d4c26 100644
  			if (n == NULL) {
  				return NULL;
  			}
-@@ -389,7 +450,7 @@ pte(uint64_t va, bool create)
+@@ -389,7 +451,7 @@ pte(uint64_t va, bool create)
  			dc_civac(&t[idx], 8);
  			t = n;
  		} else {
@@ -182,7 +183,7 @@ index e587498..40d4c26 100644
  			if (t == NULL) {
  				return NULL;
  			}
-@@ -398,34 +459,68 @@ pte(uint64_t va, bool create)
+@@ -398,34 +460,68 @@ pte(uint64_t va, bool create)
  	return &t[(va >> 12) & 0x1ff];
  }
  
@@ -273,7 +274,7 @@ index e587498..40d4c26 100644
  {
  	for (uint64_t off = 0; off < size; off += 4096) {
  		IOByteCount len = 0;
-@@ -438,12 +533,12 @@ gpu_map(uint64_t va, IOMemoryDescriptor *md, uint64_t size)
+@@ -438,12 +534,12 @@ gpu_map(uint64_t va, IOMemoryDescriptor *md, uint64_t size)
  		*p = (pa & ~0xfffull) | MALI_PTE_LEAF;
  		dc_civac(p, 8);
  	}
@@ -289,7 +290,7 @@ index e587498..40d4c26 100644
  {
  	for (uint64_t off = 0; off < size; off += 4096) {
  		uint64_t *p = pte(va + off, false);
-@@ -452,156 +547,261 @@ gpu_unmap(uint64_t va, uint64_t size)
+@@ -452,156 +548,287 @@ gpu_unmap(uint64_t va, uint64_t size)
  			dc_civac(p, 8);
  		}
  	}
@@ -310,17 +311,31 @@ index e587498..40d4c26 100644
  {
 -	for (unsigned as = 0; as < 8; as++) {
 -		uint32_t base = (uint32_t)(AS(0, 0) + as * 0x40);
++	vm_size_t tablesSize = MALI_VM_MAX_TABLES * sizeof(uint64_t);
++	vm_size_t vaSize = (VA_SLOTS / 64) * sizeof(uint64_t);
++
 +	nextVM = NULL;
 +	l0 = NULL;
 +	l0PA = 0;
++	tablesVA = NULL;
++	tablesPA = NULL;
 +	ntables = 0;
 +	asSlot = -1;
 +	faults = 0;
 +	lastUse = 0;
 +	inJob = false;
++	vaBits = NULL;
 +	vaUsed = execUsed = 0;
-+	bzero(vaBits, sizeof(vaBits));
 +	bzero(execBits, sizeof(execBits));
++	tablesVA = (uint64_t *)IOMalloc(tablesSize);
++	tablesPA = (uint64_t *)IOMalloc(tablesSize);
++	vaBits = (uint64_t *)IOMalloc(vaSize);
++	if (tablesVA == NULL || tablesPA == NULL || vaBits == NULL) {
++		return false;
++	}
++	bzero(tablesVA, tablesSize);
++	bzero(tablesPA, tablesSize);
++	bzero(vaBits, vaSize);
 +	l0 = tableAlloc(&l0PA);
 +	return l0 != NULL;
 +}
@@ -344,14 +359,26 @@ index e587498..40d4c26 100644
 +void
 +SweetMaliVM::free(void)
 +{
-+	for (uint32_t i = 0; i < ntables; i++) {
-+		if (tablesVA[i] != NULL) {
-+			kmem_free(kernel_map, (vm_offset_t)tablesVA[i],
-+			    PAGE_SIZE);
++	if (tablesVA != NULL) {
++		for (uint32_t i = 0; i < ntables; i++) {
++			if (tablesVA[i] != NULL) {
++				kmem_free(kernel_map, (vm_offset_t)tablesVA[i],
++				    PAGE_SIZE);
++			}
  		}
++		IOFree(tablesVA, MALI_VM_MAX_TABLES * sizeof(uint64_t));
++		tablesVA = NULL;
  	}
 -	return true;
 +	ntables = 0;
++	if (tablesPA != NULL) {
++		IOFree(tablesPA, MALI_VM_MAX_TABLES * sizeof(uint64_t));
++		tablesPA = NULL;
++	}
++	if (vaBits != NULL) {
++		IOFree(vaBits, (VA_SLOTS / 64) * sizeof(uint64_t));
++		vaBits = NULL;
++	}
 +	OSObject::free();
  }
  
@@ -634,7 +661,7 @@ index e587498..40d4c26 100644
  	uint32_t done = 1u << js, err = 1u << (16 + js);
 -	uint64_t t0 = mach_absolute_time();
 +	uint64_t t0;
-+
+ 
 +	if (vm == NULL || !as_bind(vm)) {
 +		if (g_bind_failures++ < 10) {
 +			IOLog("SWEET MALI: no address space for job 0x%llx\n",
@@ -644,7 +671,7 @@ index e587498..40d4c26 100644
 +	}
 +	int as = vm->asSlot;
 +	uint32_t as_fault = 1u << as, as_bus = 1u << (16 + as);
- 
++
 +	t0 = mach_absolute_time();
  	wr(g_gpu, JOB_INT_CLEAR, done | err);
 -	wr(g_gpu, MMU_INT_CLEAR, 1);
@@ -652,7 +679,7 @@ index e587498..40d4c26 100644
  	/*
  	 * Mesa wrote the job descriptors (and shader code compiled at draw
  	 * time) through write-combined mappings on this CPU: drain them
-@@ -612,8 +812,9 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+@@ -612,8 +839,9 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
  	wr(g_gpu, JS(js, JS_HEAD_NEXT) + 4, (uint32_t)(jc >> 32));
  	wr(g_gpu, JS(js, JS_AFFINITY_NEXT), g_shader);
  	wr(g_gpu, JS(js, JS_AFFINITY_NEXT) + 4, 0);
@@ -663,7 +690,7 @@ index e587498..40d4c26 100644
  
  	uint32_t raw = 0, mmu = 0;
  	uint64_t deadline;
-@@ -622,8 +823,8 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+@@ -622,8 +850,8 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
  	deadline += t0;
  	for (int spin = 0;; spin++) {
  		raw = rd(g_gpu, JOB_INT_RAWSTAT);
@@ -674,7 +701,7 @@ index e587498..40d4c26 100644
  		    mach_absolute_time() > deadline) {
  			break;
  		}
-@@ -636,11 +837,12 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+@@ -636,11 +864,12 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
  	uint64_t ns = 0;
  	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
  	uint32_t status = rd(g_gpu, JS(js, JS_STATUS));
@@ -688,7 +715,7 @@ index e587498..40d4c26 100644
  		wr(g_gpu, JOB_INT_CLEAR, done);
  		if (status_out) {
  			*status_out = 1;
-@@ -649,22 +851,42 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+@@ -649,22 +878,42 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
  	}
  	g_faults++;
  	if (g_faults <= 100) {
@@ -740,7 +767,7 @@ index e587498..40d4c26 100644
  	}
  	return kIOReturnIOError;
  }
-@@ -679,6 +901,7 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+@@ -679,6 +928,7 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
  
  static IOLock *g_qlock;
  static struct {
@@ -748,7 +775,7 @@ index e587498..40d4c26 100644
  	uint64_t jc;
  	uint32_t req;
  } g_q[MALI_QLEN];
-@@ -696,6 +919,7 @@ mali_queue_worker(__unused void *arg, __unused int wres)
+@@ -696,6 +946,7 @@ mali_queue_worker(__unused void *arg, __unused int wres)
  			IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
  		}
  		uint64_t seq = g_q_done + 1;
@@ -756,7 +783,7 @@ index e587498..40d4c26 100644
  		uint64_t jc = g_q[seq % MALI_QLEN].jc;
  		uint32_t req = g_q[seq % MALI_QLEN].req;
  		IOLockUnlock(g_qlock);
-@@ -703,8 +927,9 @@ mali_queue_worker(__unused void *arg, __unused int wres)
+@@ -703,8 +954,9 @@ mali_queue_worker(__unused void *arg, __unused int wres)
  		uint32_t status = 0;
  		uint64_t us = 0;
  		IOLockLock(g_lock);
@@ -767,7 +794,7 @@ index e587498..40d4c26 100644
  
  		IOLockLock(g_qlock);
  		g_q_done = seq;
-@@ -738,9 +963,9 @@ mali_queue_worker(__unused void *arg, __unused int wres)
+@@ -738,9 +990,9 @@ mali_queue_worker(__unused void *arg, __unused int wres)
  }
  
  static uint64_t
@@ -779,7 +806,7 @@ index e587498..40d4c26 100644
  		return 0;
  	}
  	IOLockLock(g_qlock);
-@@ -748,6 +973,8 @@ mali_queue_submit(uint64_t jc, uint32_t req)
+@@ -748,6 +1000,8 @@ mali_queue_submit(uint64_t jc, uint32_t req)
  		IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
  	}
  	uint64_t seq = ++g_q_submitted;
@@ -788,7 +815,7 @@ index e587498..40d4c26 100644
  	g_q[seq % MALI_QLEN].jc = jc;
  	g_q[seq % MALI_QLEN].req = req;
  	IOLockWakeup(g_qlock, &g_q_submitted, false);
-@@ -830,6 +1057,7 @@ mali_queue_start(void)
+@@ -830,6 +1084,7 @@ mali_queue_start(void)
  class SweetMaliBO : public OSObject {
  	OSDeclareDefaultStructors(SweetMaliBO);
  public:
@@ -796,7 +823,7 @@ index e587498..40d4c26 100644
  	IOMemoryDescriptor *md;
  	IOMemoryMap        *userMap;
  	SweetSurface       *surface;
-@@ -837,7 +1065,7 @@ public:
+@@ -837,7 +1092,7 @@ public:
  	bool                owned;
  	bool init() APPLE_KEXT_OVERRIDE
  	{
@@ -805,7 +832,7 @@ index e587498..40d4c26 100644
  		gpuVA = size = vaSize = 0; owned = false;
  		return OSObject::init();
  	}
-@@ -849,11 +1077,11 @@ OSDefineMetaClassAndStructors(SweetMaliBO, OSObject);
+@@ -849,11 +1104,11 @@ OSDefineMetaClassAndStructors(SweetMaliBO, OSObject);
  void
  SweetMaliBO::free()
  {
@@ -820,7 +847,7 @@ index e587498..40d4c26 100644
  		IOLockUnlock(g_lock);
  	}
  	if (owned) {
-@@ -863,13 +1091,14 @@ SweetMaliBO::free()
+@@ -863,13 +1118,14 @@ SweetMaliBO::free()
  	OSSafeReleaseNULL(userMap);
  	OSSafeReleaseNULL(md);
  	OSSafeReleaseNULL(surface);
@@ -837,7 +864,7 @@ index e587498..40d4c26 100644
  {
  	SweetMaliBO *bo = OSTypeAlloc(SweetMaliBO);
  
-@@ -877,23 +1106,25 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
+@@ -877,23 +1133,25 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
  		OSSafeReleaseNULL(bo);
  		return NULL;
  	}
@@ -868,7 +895,7 @@ index e587498..40d4c26 100644
  	}
  	if (!ok) {
  		static unsigned logged;
-@@ -901,7 +1132,7 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
+@@ -901,7 +1159,7 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
  			IOLog("SWEET MALI: no GPU mapping for %llu bytes: %s, "
  			    "VA in use %llu MB, %u tables\n", bo->size,
  			    va == 0 ? "VA full" : "page tables full",
@@ -877,7 +904,7 @@ index e587498..40d4c26 100644
  		}
  	}
  	IOLockUnlock(g_lock);
-@@ -918,7 +1149,7 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
+@@ -918,7 +1176,7 @@ bo_make(IOMemoryDescriptor *md, uint64_t size, task_t task, IOOptionBits cache,
  }
  
  static SweetMaliBO *
@@ -886,7 +913,7 @@ index e587498..40d4c26 100644
  {
  	if (size == 0 || size > (256ull << 20)) {
  		return NULL;
-@@ -932,7 +1163,8 @@ bo_new(uint64_t size, task_t task, bool exec)
+@@ -932,7 +1190,8 @@ bo_new(uint64_t size, task_t task, bool exec)
  	}
  	bzero(md->getBytesNoCopy(), size);
  	dc_civac(md->getBytesNoCopy(), size);
@@ -896,7 +923,7 @@ index e587498..40d4c26 100644
  	md->release();
  	if (bo != NULL) {
  		bo->owned = true;
-@@ -952,10 +1184,12 @@ bo_new(uint64_t size, task_t task, bool exec)
+@@ -952,10 +1211,12 @@ bo_new(uint64_t size, task_t task, bool exec)
  static void
  mali_selftest(void)
  {
@@ -910,7 +937,7 @@ index e587498..40d4c26 100644
  		return;
  	}
  	uint8_t *mem = (uint8_t *)OSDynamicCast(IOBufferMemoryDescriptor,
-@@ -974,16 +1208,17 @@ mali_selftest(void)
+@@ -974,16 +1235,17 @@ mali_selftest(void)
  	uint32_t status = 0;
  	uint64_t us = 0;
  	IOLockLock(g_lock);
@@ -932,7 +959,7 @@ index e587498..40d4c26 100644
  }
  
  /* ---- user client --------------------------------------------------------- */
-@@ -1003,8 +1238,9 @@ static const uint32_t mali_param_reg[] = {
+@@ -1003,8 +1265,9 @@ static const uint32_t mali_param_reg[] = {
  
  class SweetMaliUserClient : public IOUserClient {
  	OSDeclareDefaultStructors(SweetMaliUserClient);
@@ -944,7 +971,7 @@ index e587498..40d4c26 100644
  	IOReturn boReply(SweetMaliBO *bo, IOExternalMethodArguments *args);
  public:
  	bool initWithTask(task_t owningTask, void *securityID,
-@@ -1026,15 +1262,24 @@ SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID,
+@@ -1026,15 +1289,24 @@ SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID,
  		return false;
  	}
  	fTask = owningTask;
@@ -972,7 +999,7 @@ index e587498..40d4c26 100644
  	}
  	terminate();
  	return kIOReturnSuccess;
-@@ -1043,6 +1288,15 @@ SweetMaliUserClient::clientClose(void)
+@@ -1043,6 +1315,15 @@ SweetMaliUserClient::clientClose(void)
  void
  SweetMaliUserClient::free(void)
  {
@@ -988,7 +1015,7 @@ index e587498..40d4c26 100644
  	OSSafeReleaseNULL(fBOs);
  	IOUserClient::free();
  }
-@@ -1053,6 +1307,10 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
+@@ -1053,6 +1334,10 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
  	if (bo == NULL) {
  		return kIOReturnNoMemory;
  	}
@@ -999,7 +1026,7 @@ index e587498..40d4c26 100644
  	/* handle = slot + 1; freed slots are reused (OSArray holds the BO) */
  	unsigned slot = fBOs->getCount();
  	for (unsigned i = 0; i < fBOs->getCount(); i++) {
-@@ -1063,17 +1321,19 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
+@@ -1063,17 +1348,19 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
  	}
  	if (slot < fBOs->getCount()) {
  		fBOs->replaceObject(slot, bo);
@@ -1027,7 +1054,7 @@ index e587498..40d4c26 100644
  	return kIOReturnSuccess;
  }
  
-@@ -1082,7 +1342,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+@@ -1082,7 +1369,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
      IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
      void *)
  {
@@ -1036,7 +1063,7 @@ index e587498..40d4c26 100644
  		return kIOReturnNotReady;
  	}
  	const uint64_t *in = args->scalarInput;
-@@ -1094,7 +1354,8 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+@@ -1094,7 +1381,8 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
  			return kIOReturnBadArgument;
  		}
  		/* flags bit 0: PANFROST_BO_NOEXEC -> not executable */
@@ -1046,7 +1073,7 @@ index e587498..40d4c26 100644
  	case 11: {                                      /* BO_FREE */
  		if (nin < 1 || in[0] == 0 || in[0] > fBOs->getCount()) {
  			return kIOReturnBadArgument;
-@@ -1114,7 +1375,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+@@ -1114,7 +1402,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
  			OSSafeReleaseNULL(s);
  			return kIOReturnNotFound;
  		}
@@ -1055,7 +1082,7 @@ index e587498..40d4c26 100644
  		    fTask, kIOMapWriteCombineCache, false);
  		if (bo != NULL) {
  			bo->surface = s;
-@@ -1131,7 +1392,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+@@ -1131,7 +1419,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
  		uint64_t us = 0;
  		mali_queue_idle();
  		IOLockLock(g_lock);
@@ -1064,7 +1091,7 @@ index e587498..40d4c26 100644
  		IOLockUnlock(g_lock);
  		args->scalarOutput[0] = status;
  		args->scalarOutput[1] = us;
-@@ -1143,7 +1404,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+@@ -1143,7 +1431,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
  		}
  		/* Drain this CPU's write-combined stores first. */
  		__asm__ volatile ("dsb sy" : : : "memory");
@@ -1073,7 +1100,7 @@ index e587498..40d4c26 100644
  		if (seq == 0) {
  			return kIOReturnUnsupported;
  		}
-@@ -1274,10 +1535,6 @@ mali_init(void)
+@@ -1274,10 +1562,6 @@ mali_init(void)
  		    rd(g_gpu, GPU_ID));
  		return false;
  	}
@@ -1084,7 +1111,7 @@ index e587498..40d4c26 100644
  	if (!gpu_reset()) {
  		return false;
  	}
-@@ -1285,12 +1542,9 @@ mali_init(void)
+@@ -1285,12 +1569,9 @@ mali_init(void)
  		IOLog("SWEET MALI: cores did not power up\n");
  		return false;
  	}
