@@ -11,8 +11,8 @@ The A10 payload uses:
 
 | item | value |
 | --- | --- |
-| DRAM base | `0x80000000` |
-| XNU `memSize` | `0x68F00000` (1679 MiB) |
+| DRAM base | `0x82000000` |
+| XNU `memSize` | `0x66F00000` (1647 MiB) |
 | panic log | `0xE8F00000` + `0x100000` |
 | framebuffer | `0xEC000000` + `720*1600*4` |
 | highest touched address | `0xEC465000` |
@@ -59,23 +59,29 @@ If QEMU fails at startup with `Could not allocate ...` or
 releases the previous guest's committed pages with a lag; this is not a
 kernel result.
 
-## QEMU ADT and payload
+## ADT and payload
 
-QEMU's boot vCPU reports MPIDR `0x0`, not the A10 boot core `0x100`.
-Generate a QEMU-specific ADT with the required vCPU count:
+The device full-RAM ADT (`work/a10-fullram-4cpu.adt`) works under QEMU
+with `cpus=2`. QEMU's own vCPU 0 reports MPIDR `0x0` while the ADT names
+`0x100` as the boot core, but the early-boot smoke test only adopts and
+runs the boot logical CPU, so the mismatch does not block the run. Using
+the device ADT keeps the QEMU payload and the phone boot image identical
+apart from the command line:
 
 ```sh
-python3 tools/mkadt-a10.py /tmp/qemu-a10-2cpu.adt --qemu --qemu-cpus 2
 python3 tools/mkpayload.py xnu/out/kernel.development.sweet \
-    /tmp/qemu-a10-2cpu.adt /tmp/payload-a10-qemu-2cpu.bin \
-    --cmdline 'debug=0xc serial=3 cpus=2 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1 sweet_mem4g=1 nointr_consio=1'
+    work/a10-fullram-4cpu.adt /tmp/payload-a10-qemu-2cpu.bin \
+    --cmdline 'debug=0xc serial=3 cpus=2 keepsyms=1 -noprogress wdt=-1 sweet_mem4g=1 nointr_consio=1'
 python3 tools/qemu-a10.py /tmp/payload-a10-qemu-2cpu.bin /tmp/qemu-a10-2cpu \
-    --secs 4 --smp 2 --kernel xnu/out/kernel.development.sweet
+    --secs 40 --smp 2 --ram-mb 2757 --tb-size 8 --share-ram --force-low-mem \
+    --kernel xnu/out/kernel.development.sweet
 ```
 
 `--smp N` must not exceed the number of CPU nodes in the payload ADT; the
-runner rejects that before starting QEMU. Generate a fresh ADT seed
-(`os.urandom(64)`) for each boot comparison.
+runner rejects that before starting QEMU. `mkadt-a10.py --qemu
+--qemu-cpus 2` still generates a QEMU-native ADT (`0x0,0x1`) if a test
+needs those MPIDRs, but it is optional. Never flash the QEMU ADT; the
+device ADT is the one used for the phone.
 
 ## Validated 0168 runs
 
