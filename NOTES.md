@@ -43,7 +43,29 @@ inline and the object is now well under 16 KB. The first v3 push
 the four lifetime/state fixes: a full GPU reset forgets all AS bindings even
 when the cores do not come back; client free frees the BOs before destroying
 the VM; `boReply` captures the BO fields before dropping its reference; and
-`vm_destroy` drains the queue itself. CI and the device run are pending.
+`vm_destroy` drains the queue itself.
+
+CI run `48157387852` (`70dd39d`) passed the build, the ARMv8.1 LSE scan and
+all 0172 markers in 6m19s. `xnu-kernel-only` is 16,759,592 B, sha256
+`3AFC7521B82D044E33FA4D2C64E91D1918D9259BD98F4A2E9407E79B75161093`.
+The 2-core full-RAM QEMU payload `work/qemu-0172-2core-base.bin` (device ADT
+`work/a10-fullram-4cpu.adt`, `cpus=2 sweet_mem4g=1`, 16,757,216 B) reports
+`no_panic_observed`, `paniclog_lines=0` and 208 sweetlog lines:
+`RAM 0x82000000-0xe8f00000 ... 1488 MiB for the VM`, both CPUs published
+(`1/2`, `2/2`). A second payload with `sweetmali=1` (209 lines) also has no
+panic; it stops at `SWEET MALI: not a Mali-G71 (GPU_ID 0xffffffff)` and
+publishes no GPU service, which only proves the missing-hardware path is
+graceful because QEMU has no Mali model.
+
+probe99 is built for the device: boot image 16,889,856 B sha256
+`E8CDD65E96A6D5C9044A897AEBCEF9B7F635D7573EDCAC84B2FA2FD459B16EFC`,
+payload 16,757,216 B sha256
+`04D4DB2F2BE530B3FA12E71D941CF68F8FBECE5D904F9BF16133195DFDD014F5`,
+ZIP 6,114,457 B sha256
+`54256304AFA410EE9FABE9F1F6AE02E5C8135604673846CFA5F9A46D9B605CF3`.
+`check_payload.py`/`check_bootimg.py` pass (`0x82000000 + 0x66F00000`,
+CPUs `0x100,0x0`, payload info at `0x1f000`). Only `boot` may be written;
+the flash waits for explicit confirmation and a TWRP ADB connection.
 
 ### >>> UPDATE 2026-12-08: 0171 QEMU touch self-test passes; ISA target is ARMv8.0 <<<
 
