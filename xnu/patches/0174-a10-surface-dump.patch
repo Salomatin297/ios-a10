@@ -1,7 +1,19 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -279,6 +279,10 @@ AppleCLCD::start(IOService *provider)
+@@ -96,6 +96,11 @@ static bool sweet_fb_blink_on = true;
+  * user can see whether the panel copy path itself works. */
+ static uint32_t sweet_fb_stats;
+ static uint32_t sweet_fb_stats_logged;
++
++/* sweetfb_dump=N: print a downscaled rendering of the first N presented
++ * frames (which surface content actually reached us). */
++static uint32_t sweet_fb_dump;          /* frames to dump, 0 = off */
++static uint32_t sweet_fb_dumped;
+ static bool sweet_fb_bar;
+ /* Boot-arg sweetfb_keepon=1: ignore display-off requests from backboardd. */
+ static bool sweet_fb_keepon;
+@@ -279,6 +284,10 @@ AppleCLCD::start(IOService *provider)
  	if (PE_parse_boot_argn("sweetfb_stats", &stats, sizeof(stats)) && stats > 0) {
  		sweet_fb_stats = (uint32_t)stats;
  	}
@@ -12,15 +24,10 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	sweet_fb_bar = PE_parse_boot_argn("sweetfb_bar", &bar, sizeof(bar)) && bar != 0;
  	int keepon = 0;
  	sweet_fb_keepon = PE_parse_boot_argn("sweetfb_keepon", &keepon, sizeof(keepon)) && keepon != 0;
-@@ -453,6 +457,80 @@ static uint32_t sweet_fb_frames_logged;
+@@ -453,6 +462,75 @@ static uint32_t sweet_fb_frames_logged;
  static uint32_t sweet_fb_pix_logged;
  static uint32_t sweet_fb_fit_logged;
  
-+/* sweetfb_dump=N: print a downscaled rendering of the first N presented
-+ * frames (which surface content actually reached us). */
-+static uint32_t sweet_fb_dump;          /* frames to dump, 0 = off */
-+static uint32_t sweet_fb_dumped;
-+
 +#define SFD_COLS 64
 +#define SFD_ROWS 96
 +
