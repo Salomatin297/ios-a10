@@ -1,0 +1,109 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -279,6 +279,10 @@ AppleCLCD::start(IOService *provider)
+ 	if (PE_parse_boot_argn("sweetfb_stats", &stats, sizeof(stats)) && stats > 0) {
+ 		sweet_fb_stats = (uint32_t)stats;
+ 	}
++	int dump = 0;
++	if (PE_parse_boot_argn("sweetfb_dump", &dump, sizeof(dump)) && dump > 0) {
++		sweet_fb_dump = (uint32_t)dump;
++	}
+ 	sweet_fb_bar = PE_parse_boot_argn("sweetfb_bar", &bar, sizeof(bar)) && bar != 0;
+ 	int keepon = 0;
+ 	sweet_fb_keepon = PE_parse_boot_argn("sweetfb_keepon", &keepon, sizeof(keepon)) && keepon != 0;
+@@ -453,6 +457,80 @@ static uint32_t sweet_fb_frames_logged;
+ static uint32_t sweet_fb_pix_logged;
+ static uint32_t sweet_fb_fit_logged;
+ 
++/* sweetfb_dump=N: print a downscaled rendering of the first N presented
++ * frames (which surface content actually reached us). */
++static uint32_t sweet_fb_dump;          /* frames to dump, 0 = off */
++static uint32_t sweet_fb_dumped;
++
++#define SFD_COLS 64
++#define SFD_ROWS 96
++
++static uint32_t
++sweet_fb_luma(const uint8_t *p)
++{
++    /* BGRA little-endian pixel: B G R A */
++    uint32_t b = p[0], g = p[1], r = p[2];
++    return (r * 54u + g * 183u + b * 19u) >> 8;      /* 0..255 */
++}
++
++/* 64x96 luminance rendering of the whole surface + four 32x32 raw dumps. */
++static void
++sweet_fb_dump_surface(uint32_t id, const uint8_t *base, uint32_t w, uint32_t h,
++    uint32_t bytesPerRow)
++{
++    static const char shades[] = " .:-=+*#%@";
++    char line[SFD_COLS + 1];
++    IOLog("SFD frame %u surface %u %ux%u bpr %u luminance map %dx%d\n",
++        sweet_fb_dumped, id, w, h, bytesPerRow, SFD_COLS, SFD_ROWS);
++    for (int cy = 0; cy < SFD_ROWS; cy++) {
++        for (int cx = 0; cx < SFD_COLS; cx++) {
++            uint32_t x0 = (uint32_t)((uint64_t)cx * w / SFD_COLS);
++            uint32_t x1 = (uint32_t)((uint64_t)(cx + 1) * w / SFD_COLS);
++            uint32_t y0 = (uint32_t)((uint64_t)cy * h / SFD_ROWS);
++            uint32_t y1 = (uint32_t)((uint64_t)(cy + 1) * h / SFD_ROWS);
++            uint64_t acc = 0, cnt = 0;
++            for (uint32_t y = y0; y < y1; y += 4) {
++                const uint8_t *row = base + (uint64_t)y * bytesPerRow;
++                for (uint32_t x = x0; x < x1; x += 4) {
++                    acc += sweet_fb_luma(row + (uint64_t)x * 4);
++                    cnt++;
++                }
++            }
++            uint32_t l = cnt != 0 ? (uint32_t)(acc / cnt) : 0;
++            int idx = (int)(l * 9u / 255u);
++            if (idx > 9) { idx = 9; }
++            line[cx] = shades[idx];
++        }
++        line[SFD_COLS] = 0;
++        IOLog("SFD%02d %s\n", cy, line);
++    }
++    /* raw per-pixel luminance 32x32 at quarter points */
++    static const uint32_t frac = 4;
++    for (int q = 0; q < 4; q++) {
++        uint32_t ox = (w / frac) * (uint32_t)(q % 2);
++        uint32_t oy = (h / frac) * (uint32_t)(q / 2);
++        uint32_t rx = ox + (w - 2 * ox - 32) / 2;
++        uint32_t ry = oy + (h - 2 * oy - 32) / 2;
++        if (rx + 32 > w) { rx = w > 32 ? w - 32 : 0; }
++        if (ry + 32 > h) { ry = h > 32 ? h - 32 : 0; }
++        IOLog("SFD raw32 q%d at %u,%u\n", q, rx, ry);
++        for (int ry32 = 0; ry32 < 32; ry32++) {
++            char rl[33];
++            const uint8_t *row = base + (uint64_t)(ry + (uint32_t)ry32) * bytesPerRow +
++                (uint64_t)rx * 4;
++            for (int rx32 = 0; rx32 < 32; rx32++) {
++                uint32_t l = sweet_fb_luma(row + (uint64_t)rx32 * 4);
++                int idx = (int)(l * 9u / 255u);
++                if (idx > 9) { idx = 9; }
++                rl[rx32] = shades[idx];
++            }
++            rl[32] = 0;
++            IOLog("SFDR%d_%02d %s\n", q, ry32, rl);
++        }
++    }
++}
++
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+@@ -598,6 +676,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
++		if (sweet_fb_dumped < sweet_fb_dump && s->kernelAddress() != 0 &&
++		    s->bytesPerRow != 0) {
++			const uint8_t *dbase = (const uint8_t *)(s->kernelAddress() + s->offset);
++			uint32_t dw = s->width, dh = s->height, dbpr = s->bytesPerRow;
++			sweet_fb_dumped++;
++			sweet_fb_dump_surface(id, dbase, dw, dh, dbpr);
++		}
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		/*
