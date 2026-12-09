@@ -2218,7 +2218,13 @@ static const struct {
 	const char *expr;
 	uint8_t uniforms;       /* uniform switch case: 0 color_matrix, 0x95 minmax_dir/bgcolor/map/args, 0xde none */
 } sgl_texfns[] = {{0x2d, "sgl_vcm(s0)", 0}, {0x14, "sgl_cm4(s0)", 0}, {0x26, "sgl_nop()", 0xde},
-    {0x27, "sgl_vblur(s1)", 0x95}};
+    {0x27, "sgl_vblur(s1)", 0x95},
+    /*
+     * QuartzCore variants observed with MISSING in probe106.  Keep these
+     * draws alive; `s0` passthrough is an approximation until the exact
+     * shader expression is restored.  No uniform requirements beyond s0.
+     */
+    {0x1c, "s0", 0xde}, {0x3d, "s0", 0xde}, {0x42, "s0", 0xde}};
 
 static bool
 sgl_write_const(void *at, const void *val, size_t len, vm_prot_t back)
