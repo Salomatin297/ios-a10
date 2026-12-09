@@ -2292,7 +2292,7 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   `SWEET EARLY PANIC:` text before rebooting.
 
 
-## Status 2026-12-09: probe102 built + offline-verified; NOT flashed
+## Status 2026-12-09: probe102 flashed to `boot`; hardware result pending
 
 - CI `xnu` run **48301986642** on `main` commit `11eedef` (on top of
   `0aba5e6`) is green: `Build`, `Scan built kernel for ARMv8.1 LSE
@@ -2336,15 +2336,32 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   Boot core MPIDR `0x100`.  `0x1` + `0x101` added only for `cpus=4`.
   No other partitions.  `LastSystemVersion=20H392` (no DataMigration);
   no `userdata` rewrite; probe101 `sweetmali=0` remains unflashed control.
-- Probe100 remains last **flashed** image, sha256
-  `3F24A6E69155AC319C3CED88DCF817D9E3A1B82FB1157E61A4C06A6369456F53`.
-  probe101 sha256
+- **Flash 2026-12-09:** explicit user confirmation was given.  Write
+  **only `boot`** (`mmcblk0p15`); no other partition was touched.  The
+  offline-verified image was pushed to `/tmp`, its sha256 matched, `dd`
+  copied exactly **16,889,856 bytes**, `sync` ran, readback of the first
+  16,889,856 bytes of `boot` had sha256
+  `a7886465ad2dae56954e03e2fb07f9f8e020f6955879a0821de7eb92b84369a9`
+  (same image as `A7886465AD2DAE56954E03E2FB07F9F8E020F6955879A0821DE7EB92B84369A9`),
+  the `/tmp` copy was removed, and `adb reboot` was issued once.
+- **Probe100** previously flashed sha256
+  `3F24A6E69155AC319C3CED88DCF817D9E3A1B82FB1157E61A4C06A6369456F53`;
+  **probe102** last flashed sha256
+  `A7886465AD2DAE56954E03E2FB07F9F8E020F6955879A0821DE7EB92B84369A9`;
+  **probe101** sha256
   `B7914AB5D2839AD47E150EC2F69D879DEA369C3684196FE29D2DD44D1927FB23`
-  remains unflashed.  **Probe102 has NOT been flashed.**  Need explicit
-  user confirmation.  If confirmed, write **only `boot`** (`mmcblk0p15`),
-  keep everything else untouched, boot, then pull the sweet log.  If a
-  panic appears, photograph the bottom `SMP:` line and top
-  `SWEET EARLY PANIC:` before rebooting.  If probe102 hangs at
-  `ps: pset-locked`, capture `SMP: ps: spl` / `SMP: ps: pre-pset` /
-  `SMP: ps: pset-locked`; if it hangs after `pset_lock`, `SMP: ps: pset-locked`
-  was reached but `SMP: ps: state-ok` was not.
+  (`sweetmali=0`) remains unflashed.  `userdata`, GPT, recovery,
+  bootloader, modem, persist, stock backups, other partitions, and
+  `LastSystemVersion=20H392` are unchanged by this flash.  No `userdata`
+  rewrite.  No DataMigration.
+- **Hardware result pending.**  `adb devices` no longer lists a device
+  after reboot; no `SMP:` / `SWEET EARLY PANIC:` output was captured
+  automatically.  Full RAM, stable 2-core operation, GPU acceleration,
+  touch and power menu remain unconfirmed.  If a panic appears, photograph
+  the bottom `SMP:` line and top `SWEET EARLY PANIC:` before rebooting.
+  If probe102 hangs at probe100 `ps: locked`, capture `SMP: ps: spl` /
+  `SMP: ps: pre-pset` / `SMP: ps: pset-locked`; if it hangs after
+  `pset_lock`, `SMP: ps: pset-locked` was reached but `SMP: ps: state-ok`
+  was not.  If the phone returns to TWRP/recovery, pull the sweet log;
+  compare `ps: locked` / `ps: spl` / `ps: pre-pset` / `ps: pset-locked` /
+  `ps: state-ok` / `ps: pset-unlocked` / `ps: cpu-started` / `ps: idle`.
