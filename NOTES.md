@@ -2425,7 +2425,14 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   (= `83694DD0E2A0B4224F67C816F017D7C100CCFFE846193FFD5BA8E600CA4309B1`); `dd` exactly `16,889,856` bytes; `sync`; readback SHA256
   match; `/tmp` removed; `adb reboot`.  Flash only `boot` (`mmcblk0p15`);
   no `userdata`, no other partitions, no `LastSystemVersion` change, no
-  DataMigration.  **Hardware result pending**; ADB was not checked after
-  reboot and no screen output was captured automatically.
-  If still black, photo + pull probe103 log; if white, return to probe102
-  with explicit confirmation and investigate blank source renderer.
+  DataMigration.
+- **Hardware result probe103: screen is WHITE.**  User confirms the
+  fullscreen white test pattern.  Therefore panel + backlight + kernel
+  final-copy/fit-copy are working.  **Proven:** probe102's black screen is
+  due to blank source rendering, not panel/backlight/final-copy.  **Not
+  proven:** PosterBoard crash, `AppleM2ScalerCSCDriver`, `AppleM2Scaler`,
+  `AGXAccelerator`, Metal renderer, or any other rendering service as root
+  cause.  No probe103 sweet log was pulled; ADB state was not checked after
+  reboot, but the screen result is known.  Next is renderer selection and
+  blank source production in backboardd/CoreAnimation, not display output.
+  Returning to probe102 requires separate explicit confirmation.
