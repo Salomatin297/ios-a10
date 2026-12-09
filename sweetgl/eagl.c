@@ -526,10 +526,14 @@ sgl_ShaderSourceARB(void *rctx, GLhandleARB shader, GLsizei count, const GLcharA
 		}
 	}
 	if (dump_shaders) {
-		/* whole source, in 400-byte pieces (log lines are 512 bytes) */
+		/*
+		 * Whole source.  sweet_drm_log keeps 240 bytes; the kernel
+		 * prefixes "SWEETGL: sweetgl: ", so 400-byte pieces lose the
+		 * middle of every piece.  160 bytes stay complete.
+		 */
 		sweet_drm_log("sweetgl: shader %u source (%zu bytes):", H(shader), strlen(src));
-		for (size_t i = 0, l = strlen(src); i < l; i += 400) {
-			sweet_drm_log("sweetgl:   | %.400s", src + i);
+		for (size_t i = 0, l = strlen(src); i < l; i += 160) {
+			sweet_drm_log("sweetgl:   | %.160s", src + i);
 		}
 	}
 	const GLchar *one = src;
@@ -1217,9 +1221,9 @@ sgl_CompileShaderARB(void *rctx, GLhandleARB shader)
 		static char log[1024], src[4096];
 		glGetShaderInfoLog(H(shader), sizeof(log), NULL, log);
 		glGetShaderSource(H(shader), sizeof(src), NULL, src);
-		sweet_drm_log("sweetgl: shader %u compile failed: %.400s", H(shader), log);
-		for (size_t i = 0, n = strlen(src); i < n; i += 400) {
-			sweet_drm_log("sweetgl:   src %.400s", src + i);
+		sweet_drm_log("sweetgl: shader %u compile failed: %.200s", H(shader), log);
+		for (size_t i = 0, n = strlen(src); i < n; i += 160) {
+			sweet_drm_log("sweetgl:   src %.160s", src + i);
 		}
 	}
 }
@@ -2223,8 +2227,13 @@ static const struct {
      * QuartzCore variants observed with MISSING in probe106.  Keep these
      * draws alive; `s0` passthrough is an approximation until the exact
      * shader expression is restored.  No uniform requirements beyond s0.
+     *
+     * 0x3d's template (noise_scale, sampler2D texture0, texcoordN) does
+     * not declare s0 itself, unlike 0x1c/0x42, so a bare "s0" leaves the
+     * generated `gl_FragData[0] = s0;` undeclared.  It samples the layer
+     * through texture0 and keeps the noise body's own assignment.
      */
-    {0x1c, "s0", 0xde}, {0x3d, "s0", 0xde}, {0x42, "s0", 0xde}};
+    {0x1c, "s0", 0xde}, {0x3d, "texture2D(texture0, texcoordN.xy)", 0xde}, {0x42, "s0", 0xde}};
 
 static bool
 sgl_write_const(void *at, const void *val, size_t len, vm_prot_t back)
