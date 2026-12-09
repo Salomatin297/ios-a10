@@ -1,17 +1,18 @@
 diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 --- a/bsd/dev/sweet_emmc.c
 +++ b/bsd/dev/sweet_emmc.c
-@@ -34,6 +34,9 @@
+@@ -34,6 +34,10 @@
  /* bsd/dev/sweet_ufs.c: the console ring shared by all SWEET boards. */
  extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
  extern uint64_t sweet_log_position(void);
 +extern void sweet_log_append(const char *c, int size);
++extern int get_preemption_level(void);
 +/* osfmk/arm64/sweet_early.c: lock-free on-screen bring-up marker. */
 +extern void sweet_early_status(const char *label);
  /* osfmk/kern/waitq.c: 4-core panic diagnostic, see sweet_wq_check(). */
  extern void sweet_wq_check(const char *tag);
  extern unsigned int sweet_wq_bad_count(void);
-@@ -1463,11 +1466,28 @@
+@@ -1463,11 +1467,28 @@
  sweet_emmc_log_flush_now(const char *tag)
  {
  	int error;
@@ -41,7 +42,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
  	error = sweet_emmc_log_flush();
  	lck_mtx_unlock(&sweet_emmc_lock);
  	if (error) {
-@@ -1476,14 +1496,30 @@
+@@ -1476,14 +1497,30 @@
  }
  
  /*
