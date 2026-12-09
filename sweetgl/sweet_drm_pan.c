@@ -360,10 +360,24 @@ get_param(struct drm_panfrost_get_param *p)
 static int
 submit_async(struct drm_panfrost_submit *s)
 {
-	uint64_t in[2] = {s->jc, s->requirements}, out[2] = {0, 0};
+	uint32_t bo_handle_count = s->bo_handle_count;
+	uint32_t nin = 3 + bo_handle_count;
+	uint64_t *in = (uint64_t *)malloc((size_t)nin * sizeof(*in));
+	uint64_t out[2] = {0, 0};
 	uint32_t n = 2;
+	if (in == NULL) {
+		return -ENOMEM;
+	}
+	const uint32_t *h = (const uint32_t *)(uintptr_t)s->bo_handles;
+	in[0] = s->jc;
+	in[1] = s->requirements;
+	in[2] = bo_handle_count;
+	for (uint32_t i = 0; i < bo_handle_count; i++) {
+		in[3 + i] = h != NULL ? h[i] : 0;
+	}
 	uint64_t c0 = now_ns();
-	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, 2, out, &n);
+	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, nin, out, &n);
+	free(in);
 	uint64_t seq = out[0];
 	uint64_t c1 = now_ns();
 	pthread_mutex_lock(&lock);
@@ -424,10 +438,24 @@ submit(struct drm_panfrost_submit *s)
 			return 0;
 		}
 	}
-	uint64_t in[2] = {s->jc, s->requirements}, out[2] = {0};
+	uint32_t bo_handle_count = s->bo_handle_count;
+	uint32_t nin = 3 + bo_handle_count;
+	uint64_t *in = (uint64_t *)malloc((size_t)nin * sizeof(*in));
+	uint64_t out[2] = {0};
 	uint32_t n = 2;
+	if (in == NULL) {
+		return -ENOMEM;
+	}
+	const uint32_t *h = (const uint32_t *)(uintptr_t)s->bo_handles;
+	in[0] = s->jc;
+	in[1] = s->requirements;
+	in[2] = bo_handle_count;
+	for (uint32_t i = 0; i < bo_handle_count; i++) {
+		in[3 + i] = h != NULL ? h[i] : 0;
+	}
 	uint64_t c0 = now_ns();
-	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_SUBMIT, in, 2, out, &n);
+	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_SUBMIT, in, nin, out, &n);
+	free(in);
 	uint64_t c1 = now_ns();
 	pthread_mutex_lock(&lock);
 	uint32_t nr = ++submits, nf = failed_submits += kr != KERN_SUCCESS;

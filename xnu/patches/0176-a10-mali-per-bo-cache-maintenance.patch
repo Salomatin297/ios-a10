@@ -1,0 +1,299 @@
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -52,7 +52,6 @@
+ extern "C" uint64_t kvtophys(vm_offset_t va);
+ extern "C" vm_offset_t phystokv(uint64_t pa);
+ extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
+-extern "C" void FlushPoC_Dcache(void);      /* clean + invalidate all D-cache */
+ extern "C" void sweet_mali_publish(IOService *provider);
+ extern "C" kern_return_t kernel_thread_start(void (*)(void *, int), void *,
+     thread_t *);
+@@ -213,6 +212,12 @@
+ 	__asm__ volatile ("dsb sy" : : : "memory");
+ }
+ 
++class SweetMaliBO;
++
++/* Clean + invalidate CPU caches for the rendered BOs in one submitted job. */
++static void mali_flush_bos(SweetMaliBO **bos, uint32_t nbo);
++static void mali_release_bos(SweetMaliBO **bos, uint32_t nbo);
++
+ /* ---- GPU power, clock, reset (probe77/probe81) --------------------------- */
+ 
+ static bool
+@@ -595,7 +600,8 @@
+ 
+ /* Run one job chain to completion. Lock held. Returns 0 or an error code. */
+ static IOReturn
+-gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
++gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out,
++    SweetMaliBO **bos, uint32_t nbo)
+ {
+ 	unsigned js = (req & 1) ? 0 : 1;        /* PANFROST_JD_REQ_FS -> slot 0 */
+ 	uint32_t done = 1u << js, err = 1u << (16 + js);
+@@ -616,13 +622,13 @@
+ 	 * flush on the GPU side has run when completion is observed.
+ 	 */
+ 	__asm__ volatile ("dsb sy" : : : "memory");
+-	FlushPoC_Dcache();
+ 	wr(g_gpu, JS(js, JS_HEAD_NEXT), (uint32_t)jc);
+ 	wr(g_gpu, JS(js, JS_HEAD_NEXT) + 4, (uint32_t)(jc >> 32));
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT), g_shader);
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT) + 4, 0);
+ 	wr(g_gpu, JS(js, JS_CONFIG_NEXT), JS_CONFIG_VAL);
+-	wr(g_gpu, JS(js, JS_COMMAND_NEXT), 1);
++	mali_flush_bos(bos, nbo);              /* immediately before JS_COMMAND_NEXT */
++	wr(g_gpu, JS(js, JS_COMMAND_NEXT), 1); /* JS_COMMAND_NEXT */
+ 
+ 	uint32_t raw = 0, mmu = 0;
+ 	uint64_t deadline;
+@@ -651,7 +657,7 @@
+ 	g_jobs++;
+ 	if ((raw & done) && !(raw & err) && !(mmu & 1)) {
+ 		wr(g_gpu, JOB_INT_CLEAR, done);
+-		FlushPoC_Dcache();
++		mali_flush_bos(bos, nbo);       /* immediately after completion */
+ 		if (status_out) {
+ 			*status_out = 1;
+ 		}
+@@ -688,9 +694,12 @@
+ #define MALI_QLEN               64
+ 
+ static IOLock *g_qlock;
++static thread_t g_q_thread;
+ static struct {
+ 	uint64_t jc;
+ 	uint32_t req;
++	SweetMaliBO **bos;
++	uint32_t nbo;                 /* raw handles; invalid slots are NULL */
+ } g_q[MALI_QLEN];
+ static uint64_t g_q_submitted, g_q_done;
+ static bool g_q_on;
+@@ -700,20 +709,26 @@
+ static void
+ mali_queue_worker(__unused void *arg, __unused int wres)
+ {
++	g_q_thread = current_thread();
+ 	IOLockLock(g_qlock);
+ 	for (;;) {
+ 		while (g_q_done == g_q_submitted) {
+ 			IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
+ 		}
+ 		uint64_t seq = g_q_done + 1;
+-		uint64_t jc = g_q[seq % MALI_QLEN].jc;
+-		uint32_t req = g_q[seq % MALI_QLEN].req;
++		uint64_t slot = seq % MALI_QLEN;
++		uint64_t jc = g_q[slot].jc;
++		uint32_t req = g_q[slot].req;
++		SweetMaliBO **bos = g_q[slot].bos;
++		uint32_t nbo = g_q[slot].nbo;
++		g_q[slot].bos = NULL;
++		g_q[slot].nbo = 0;
+ 		IOLockUnlock(g_qlock);
+ 
+ 		uint32_t status = 0;
+ 		uint64_t us = 0;
+ 		IOLockLock(g_lock);
+-		IOReturn r = gpu_run(jc, req, &status, &us);
++		IOReturn r = gpu_run(jc, req, &status, &us, bos, nbo);
+ 		IOLockUnlock(g_lock);
+ 
+ 		IOLockLock(g_qlock);
+@@ -744,11 +759,14 @@
+ 			g_q_n = g_q_frag = g_q_failed = 0;
+ 			g_q_busy_us = g_q_max_us = 0;
+ 		}
++		IOLockUnlock(g_qlock);
++		mali_release_bos(bos, nbo);     /* drop per-job references */
++		IOLockLock(g_qlock);
+ 	}
+ }
+ 
+ static uint64_t
+-mali_queue_submit(uint64_t jc, uint32_t req)
++mali_queue_submit(uint64_t jc, uint32_t req, SweetMaliBO **bos, uint32_t nbo)
+ {
+ 	if (!g_q_on) {
+ 		return 0;
+@@ -758,8 +776,11 @@
+ 		IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
+ 	}
+ 	uint64_t seq = ++g_q_submitted;
+-	g_q[seq % MALI_QLEN].jc = jc;
+-	g_q[seq % MALI_QLEN].req = req;
++	uint64_t slot = seq % MALI_QLEN;
++	g_q[slot].jc = jc;
++	g_q[slot].req = req;
++	g_q[slot].bos = bos;
++	g_q[slot].nbo = nbo;
+ 	IOLockWakeup(g_qlock, &g_q_submitted, false);
+ 	IOLockUnlock(g_qlock);
+ 	return seq;
+@@ -860,7 +881,9 @@
+ SweetMaliBO::free()
+ {
+ 	if (gpuVA != 0) {
+-		mali_queue_idle();
++		if (current_thread() != g_q_thread) {
++			mali_queue_idle();
++		}
+ 		IOLockLock(g_lock);
+ 		gpu_unmap(gpuVA, size);
+ 		va_free(gpuVA, vaSize ? vaSize : size);
+@@ -874,6 +897,92 @@
+ 	OSSafeReleaseNULL(md);
+ 	OSSafeReleaseNULL(surface);
+ 	OSObject::free();
++}
++
++static void
++mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
++{
++	if (bos == NULL || nbo == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < nbo; i++) {
++		SweetMaliBO *bo = bos[i];
++		if (bo == NULL || bo->md == NULL || bo->size == 0) {
++			continue;
++		}
++
++		vm_offset_t va = 0;
++		IOMemoryMap *map = NULL;
++		IOBufferMemoryDescriptor *buffer =
++		    OSDynamicCast(IOBufferMemoryDescriptor, bo->md);
++		if (buffer != NULL) {
++			void *p = buffer->getBytesNoCopy();
++			if (p != NULL) {
++				va = (vm_offset_t)p;
++			}
++		} else {
++			map = bo->md->map(kIOMapWriteCombineCache);
++			if (map != NULL) {
++				va = (vm_offset_t)map->getVirtualAddress();
++			}
++		}
++
++		if (va != 0) {
++			/* Kernel CPU VA, not bo->gpuVA; FlushPoC_DcacheRegion uses dc civac. */
++			FlushPoC_DcacheRegion(va, (size_t)bo->size);
++		}
++		if (map != NULL) {
++			map->release();
++		}
++	}
++}
++
++static void
++mali_release_bos(SweetMaliBO **bos, uint32_t nbo)
++{
++	if (bos == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < nbo; i++) {
++		if (bos[i] != NULL) {
++			bos[i]->release();
++		}
++	}
++	IOFreeData(bos, (size_t)nbo * sizeof(*bos));
++}
++
++static SweetMaliBO **
++mali_bos_retain(OSArray *fBOs, const uint64_t *scalar_handles, uint32_t nbo)
++{
++	if (nbo == 0) {
++		return NULL;
++	}
++	if (fBOs == NULL || scalar_handles == NULL) {
++		return NULL;
++	}
++	SweetMaliBO **bos = (SweetMaliBO **)
++	    IOMallocData((size_t)nbo * sizeof(*bos));
++	if (bos == NULL) {
++		return NULL;
++	}
++	bzero(bos, (size_t)nbo * sizeof(*bos));
++
++	unsigned fBO_count = fBOs->getCount();
++	for (uint32_t i = 0; i < nbo; i++) {
++		uint64_t raw_handle = scalar_handles[i];
++		if (raw_handle == 0 || raw_handle > fBO_count) {
++			continue;               /* invalid handle: no cache op, no retain */
++		}
++		uint32_t handle = (uint32_t)raw_handle;
++		OSObject *obj = fBOs->getObject(handle - 1);
++		SweetMaliBO *bo = OSDynamicCast(SweetMaliBO, obj);
++		if (bo == NULL) {
++			continue;               /* freed slot / wrong type: no retain */
++		}
++		bo->retain();
++		bos[i] = bo;
++	}
++	return bos;
+ }
+ 
+ /* GPU-map md (size rounded to 4 KB) and map it into task. */
+@@ -983,8 +1092,9 @@
+ 	dc_civac(mem, 16384);
+ 	uint32_t status = 0;
+ 	uint64_t us = 0;
++	SweetMaliBO *job_bo = bo;
+ 	IOLockLock(g_lock);
+-	IOReturn r = gpu_run(bo->gpuVA, 0, &status, &us);
++	IOReturn r = gpu_run(bo->gpuVA, 0, &status, &us, &job_bo, 1);
+ 	IOLockUnlock(g_lock);
+ 	dc_civac(mem, 16384);
+ 	uint32_t got = *(uint32_t *)(void *)(mem + 0x800);
+@@ -1134,27 +1244,47 @@
+ 		return boReply(bo, args);
+ 	}
+ 	case 13: {                                      /* SUBMIT (sync) */
+-		if (nin < 2 || args->scalarOutputCount < 2) {
++		if (nin < 3 || args->scalarOutputCount < 2) {
+ 			return kIOReturnBadArgument;
+ 		}
++		if (in[2] > (uint64_t)(nin - 3)) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t bo_handle_count = (uint32_t)in[2];
+ 		uint32_t status = 0;
+ 		uint64_t us = 0;
+ 		mali_queue_idle();
++		SweetMaliBO **bos = mali_bos_retain(fBOs, in + 3, bo_handle_count);
++		if (bo_handle_count != 0 && bos == NULL) {
++			return kIOReturnNoMemory;
++		}
+ 		IOLockLock(g_lock);
+-		IOReturn r = gpu_run(in[0], (uint32_t)in[1], &status, &us);
++		IOReturn r = gpu_run(in[0], (uint32_t)in[1], &status, &us,
++		    bos, bo_handle_count);
+ 		IOLockUnlock(g_lock);
++		mali_release_bos(bos, bo_handle_count);
+ 		args->scalarOutput[0] = status;
+ 		args->scalarOutput[1] = us;
+ 		return r;
+ 	}
+ 	case 17: {                                      /* SUBMIT_ASYNC */
+-		if (nin < 2 || args->scalarOutputCount < 1) {
++		if (nin < 3 || args->scalarOutputCount < 1) {
+ 			return kIOReturnBadArgument;
++		}
++		if (in[2] > (uint64_t)(nin - 3)) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t bo_handle_count = (uint32_t)in[2];
++		SweetMaliBO **bos = mali_bos_retain(fBOs, in + 3, bo_handle_count);
++		if (bo_handle_count != 0 && bos == NULL) {
++			return kIOReturnNoMemory;
+ 		}
+ 		/* Drain this CPU's write-combined stores first. */
+ 		__asm__ volatile ("dsb sy" : : : "memory");
+-		uint64_t seq = mali_queue_submit(in[0], (uint32_t)in[1]);
++		uint64_t seq = mali_queue_submit(in[0], (uint32_t)in[1], bos,
++		    bo_handle_count);
+ 		if (seq == 0) {
++			mali_release_bos(bos, bo_handle_count);
+ 			return kIOReturnUnsupported;
+ 		}
+ 		args->scalarOutput[0] = seq;
