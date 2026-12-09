@@ -392,7 +392,6 @@ submit_async(struct drm_panfrost_submit *s)
 		sweet_drm_log("sweetgl: job queue on, submits do not wait for the GPU");
 	}
 	last_seq = seq;
-	const uint32_t *h = (const uint32_t *)(uintptr_t)s->bo_handles;
 	for (uint32_t i = 0; h != NULL && i < s->bo_handle_count; i++) {
 		struct sbo *b = sbo(h[i]);
 		if (b != NULL) {
