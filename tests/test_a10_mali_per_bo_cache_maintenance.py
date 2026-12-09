@@ -174,10 +174,10 @@ class SourceContractTests(unittest.TestCase):
         async_job = s[s.index("case 17:"):]
         self.assertIn("mali_bos_retain(fBOs, in + 3, bo_handle_count);", sync)
         self.assertIn("mali_bos_retain(fBOs, in + 3, bo_handle_count);", async_job)
-        self.assertIn("gpu_run(in[0], (uint32_t)in[1], &status, &us,", sync)
+        self.assertIn("gpu_run(fVM, in[0], (uint32_t)in[1], &status, &us,", sync)
         self.assertIn("bos, bo_handle_count);", sync)
         self.assertIn("mali_release_bos(bos, bo_handle_count);", sync)
-        self.assertIn("mali_queue_submit(in[0], (uint32_t)in[1], bos,", async_job)
+        self.assertIn("mali_queue_submit(fVM, in[0], (uint32_t)in[1], bos,", async_job)
         self.assertIn("bo_handle_count);", async_job)
         self.assertIn("mali_release_bos(bos, bo_handle_count);", async_job)  # seq==0 rollback
         self.assertIn("mali_release_bos(bos, nbo);", s)                  # worker completion

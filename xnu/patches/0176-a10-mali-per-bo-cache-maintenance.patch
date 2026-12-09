@@ -1,7 +1,8 @@
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 2991bda..7f7727d 100644
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -52,7 +52,6 @@
+@@ -58,7 +58,6 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern "C" uint64_t kvtophys(vm_offset_t va);
  extern "C" vm_offset_t phystokv(uint64_t pa);
  extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
@@ -9,7 +10,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  extern "C" void sweet_mali_publish(IOService *provider);
  extern "C" kern_return_t kernel_thread_start(void (*)(void *, int), void *,
      thread_t *);
-@@ -213,6 +212,12 @@
+@@ -216,6 +215,12 @@ dc_civac(const void *p, size_t len)
  	__asm__ volatile ("dsb sy" : : : "memory");
  }
  
@@ -22,18 +23,17 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  /* ---- GPU power, clock, reset (probe77/probe81) --------------------------- */
  
  static bool
-@@ -595,7 +600,8 @@
+@@ -811,7 +816,7 @@ static uint32_t g_bind_failures;
  
- /* Run one job chain to completion. Lock held. Returns 0 or an error code. */
  static IOReturn
--gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
-+gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out,
-+    SweetMaliBO **bos, uint32_t nbo)
+ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
+-    uint64_t *us_out)
++    uint64_t *us_out, SweetMaliBO **bos, uint32_t nbo)
  {
  	unsigned js = (req & 1) ? 0 : 1;        /* PANFROST_JD_REQ_FS -> slot 0 */
  	uint32_t done = 1u << js, err = 1u << (16 + js);
-@@ -616,13 +622,13 @@
- 	 * flush on the GPU side has run when completion is observed.
+@@ -836,13 +841,13 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
+ 	 * before the GPU reads them.
  	 */
  	__asm__ volatile ("dsb sy" : : : "memory");
 -	FlushPoC_Dcache();
@@ -41,28 +41,29 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	wr(g_gpu, JS(js, JS_HEAD_NEXT) + 4, (uint32_t)(jc >> 32));
  	wr(g_gpu, JS(js, JS_AFFINITY_NEXT), g_shader);
  	wr(g_gpu, JS(js, JS_AFFINITY_NEXT) + 4, 0);
- 	wr(g_gpu, JS(js, JS_CONFIG_NEXT), JS_CONFIG_VAL);
+ 	wr(g_gpu, JS(js, JS_CONFIG_NEXT), JS_CONFIG_VAL | (uint32_t)as);
 -	wr(g_gpu, JS(js, JS_COMMAND_NEXT), 1);
 +	mali_flush_bos(bos, nbo);              /* immediately before JS_COMMAND_NEXT */
 +	wr(g_gpu, JS(js, JS_COMMAND_NEXT), 1); /* JS_COMMAND_NEXT */
+ 	vm->inJob = true;
  
  	uint32_t raw = 0, mmu = 0;
- 	uint64_t deadline;
-@@ -651,7 +657,7 @@
+@@ -873,7 +878,7 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
  	g_jobs++;
- 	if ((raw & done) && !(raw & err) && !(mmu & 1)) {
+ 	if ((raw & done) && !(raw & err) && !mmu) {
  		wr(g_gpu, JOB_INT_CLEAR, done);
 -		FlushPoC_Dcache();
 +		mali_flush_bos(bos, nbo);       /* immediately after completion */
  		if (status_out) {
  			*status_out = 1;
  		}
-@@ -688,9 +694,12 @@
+@@ -930,10 +935,13 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
  #define MALI_QLEN               64
  
  static IOLock *g_qlock;
 +static thread_t g_q_thread;
  static struct {
+ 	SweetMaliVM *vm;
  	uint64_t jc;
  	uint32_t req;
 +	SweetMaliBO **bos;
@@ -70,7 +71,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  } g_q[MALI_QLEN];
  static uint64_t g_q_submitted, g_q_done;
  static bool g_q_on;
-@@ -700,20 +709,26 @@
+@@ -943,23 +951,30 @@ static uint32_t g_q_n, g_q_frag, g_q_failed, g_q_failed_total;
  static void
  mali_queue_worker(__unused void *arg, __unused int wres)
  {
@@ -81,9 +82,11 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  			IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
  		}
  		uint64_t seq = g_q_done + 1;
+-		SweetMaliVM *vm = g_q[seq % MALI_QLEN].vm;
 -		uint64_t jc = g_q[seq % MALI_QLEN].jc;
 -		uint32_t req = g_q[seq % MALI_QLEN].req;
 +		uint64_t slot = seq % MALI_QLEN;
++		SweetMaliVM *vm = g_q[slot].vm;
 +		uint64_t jc = g_q[slot].jc;
 +		uint32_t req = g_q[slot].req;
 +		SweetMaliBO **bos = g_q[slot].bos;
@@ -95,34 +98,33 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  		uint32_t status = 0;
  		uint64_t us = 0;
  		IOLockLock(g_lock);
--		IOReturn r = gpu_run(jc, req, &status, &us);
-+		IOReturn r = gpu_run(jc, req, &status, &us, bos, nbo);
+-		IOReturn r = gpu_run(vm, jc, req, &status, &us);
++		IOReturn r = gpu_run(vm, jc, req, &status, &us, bos, nbo);
  		IOLockUnlock(g_lock);
+ 		vm->release();
++		mali_release_bos(bos, nbo);     /* drop per-job references */
  
  		IOLockLock(g_qlock);
-@@ -744,11 +759,14 @@
- 			g_q_n = g_q_frag = g_q_failed = 0;
- 			g_q_busy_us = g_q_max_us = 0;
- 		}
-+		IOLockUnlock(g_qlock);
-+		mali_release_bos(bos, nbo);     /* drop per-job references */
-+		IOLockLock(g_qlock);
- 	}
+ 		g_q_done = seq;
+@@ -993,7 +1008,8 @@ mali_queue_worker(__unused void *arg, __unused int wres)
  }
  
  static uint64_t
--mali_queue_submit(uint64_t jc, uint32_t req)
-+mali_queue_submit(uint64_t jc, uint32_t req, SweetMaliBO **bos, uint32_t nbo)
+-mali_queue_submit(SweetMaliVM *vm, uint64_t jc, uint32_t req)
++mali_queue_submit(SweetMaliVM *vm, uint64_t jc, uint32_t req,
++    SweetMaliBO **bos, uint32_t nbo)
  {
- 	if (!g_q_on) {
+ 	if (!g_q_on || vm == NULL) {
  		return 0;
-@@ -758,8 +776,11 @@
- 		IOLockSleep(g_qlock, &g_q_submitted, THREAD_UNINT);
+@@ -1004,9 +1020,12 @@ mali_queue_submit(SweetMaliVM *vm, uint64_t jc, uint32_t req)
  	}
  	uint64_t seq = ++g_q_submitted;
+ 	vm->retain();           /* the worker drops it after the job */
+-	g_q[seq % MALI_QLEN].vm = vm;
 -	g_q[seq % MALI_QLEN].jc = jc;
 -	g_q[seq % MALI_QLEN].req = req;
 +	uint64_t slot = seq % MALI_QLEN;
++	g_q[slot].vm = vm;
 +	g_q[slot].jc = jc;
 +	g_q[slot].req = req;
 +	g_q[slot].bos = bos;
@@ -130,23 +132,21 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  	IOLockWakeup(g_qlock, &g_q_submitted, false);
  	IOLockUnlock(g_qlock);
  	return seq;
-@@ -860,7 +881,9 @@
+@@ -1108,7 +1127,9 @@ void
  SweetMaliBO::free()
  {
- 	if (gpuVA != 0) {
+ 	if (gpuVA != 0 && vm != NULL) {
 -		mali_queue_idle();
 +		if (current_thread() != g_q_thread) {
 +			mali_queue_idle();
 +		}
  		IOLockLock(g_lock);
- 		gpu_unmap(gpuVA, size);
- 		va_free(gpuVA, vaSize ? vaSize : size);
-@@ -874,6 +897,92 @@
- 	OSSafeReleaseNULL(md);
- 	OSSafeReleaseNULL(surface);
+ 		vm->unmap(gpuVA, size);
+ 		vm->vaFree(gpuVA, vaSize ? vaSize : size);
+@@ -1125,6 +1146,92 @@ SweetMaliBO::free()
  	OSObject::free();
-+}
-+
+ }
+ 
 +static void
 +mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
 +{
@@ -231,31 +231,33 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +		bos[i] = bo;
 +	}
 +	return bos;
- }
- 
++}
++
  /* GPU-map md (size rounded to 4 KB) and map it into task. */
-@@ -983,8 +1092,9 @@
+ static SweetMaliBO *
+ bo_make(SweetMaliVM *vm, IOMemoryDescriptor *md, uint64_t size, task_t task,
+@@ -1237,8 +1344,9 @@ mali_selftest(void)
  	dc_civac(mem, 16384);
  	uint32_t status = 0;
  	uint64_t us = 0;
 +	SweetMaliBO *job_bo = bo;
  	IOLockLock(g_lock);
--	IOReturn r = gpu_run(bo->gpuVA, 0, &status, &us);
-+	IOReturn r = gpu_run(bo->gpuVA, 0, &status, &us, &job_bo, 1);
+-	IOReturn r = gpu_run(vm, bo->gpuVA, 0, &status, &us);
++	IOReturn r = gpu_run(vm, bo->gpuVA, 0, &status, &us, &job_bo, 1);
  	IOLockUnlock(g_lock);
  	dc_civac(mem, 16384);
  	uint32_t got = *(uint32_t *)(void *)(mem + 0x800);
-@@ -1134,27 +1244,47 @@
+@@ -1415,27 +1523,47 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
  		return boReply(bo, args);
  	}
  	case 13: {                                      /* SUBMIT (sync) */
 -		if (nin < 2 || args->scalarOutputCount < 2) {
 +		if (nin < 3 || args->scalarOutputCount < 2) {
- 			return kIOReturnBadArgument;
- 		}
-+		if (in[2] > (uint64_t)(nin - 3)) {
 +			return kIOReturnBadArgument;
 +		}
++		if (in[2] > (uint64_t)(nin - 3)) {
+ 			return kIOReturnBadArgument;
+ 		}
 +		uint32_t bo_handle_count = (uint32_t)in[2];
  		uint32_t status = 0;
  		uint64_t us = 0;
@@ -265,8 +267,8 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +			return kIOReturnNoMemory;
 +		}
  		IOLockLock(g_lock);
--		IOReturn r = gpu_run(in[0], (uint32_t)in[1], &status, &us);
-+		IOReturn r = gpu_run(in[0], (uint32_t)in[1], &status, &us,
+-		IOReturn r = gpu_run(fVM, in[0], (uint32_t)in[1], &status, &us);
++		IOReturn r = gpu_run(fVM, in[0], (uint32_t)in[1], &status, &us,
 +		    bos, bo_handle_count);
  		IOLockUnlock(g_lock);
 +		mali_release_bos(bos, bo_handle_count);
@@ -278,7 +280,7 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 -		if (nin < 2 || args->scalarOutputCount < 1) {
 +		if (nin < 3 || args->scalarOutputCount < 1) {
  			return kIOReturnBadArgument;
-+		}
+ 		}
 +		if (in[2] > (uint64_t)(nin - 3)) {
 +			return kIOReturnBadArgument;
 +		}
@@ -286,11 +288,11 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 +		SweetMaliBO **bos = mali_bos_retain(fBOs, in + 3, bo_handle_count);
 +		if (bo_handle_count != 0 && bos == NULL) {
 +			return kIOReturnNoMemory;
- 		}
++		}
  		/* Drain this CPU's write-combined stores first. */
  		__asm__ volatile ("dsb sy" : : : "memory");
--		uint64_t seq = mali_queue_submit(in[0], (uint32_t)in[1]);
-+		uint64_t seq = mali_queue_submit(in[0], (uint32_t)in[1], bos,
+-		uint64_t seq = mali_queue_submit(fVM, in[0], (uint32_t)in[1]);
++		uint64_t seq = mali_queue_submit(fVM, in[0], (uint32_t)in[1], bos,
 +		    bo_handle_count);
  		if (seq == 0) {
 +			mali_release_bos(bos, bo_handle_count);

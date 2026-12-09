@@ -1,7 +1,8 @@
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index e639c70..2991bda 100644
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -52,6 +52,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -58,6 +58,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern "C" uint64_t kvtophys(vm_offset_t va);
  extern "C" vm_offset_t phystokv(uint64_t pa);
  extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
@@ -9,26 +10,17 @@ diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
  extern "C" void sweet_mali_publish(IOService *provider);
  extern "C" kern_return_t kernel_thread_start(void (*)(void *, int), void *,
      thread_t *);
-@@ -606,8 +607,16 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
- 	 * Mesa wrote the job descriptors (and shader code compiled at draw
- 	 * time) through write-combined mappings on this CPU: drain them
+@@ -835,6 +836,7 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
  	 * before the GPU reads them.
-+	 *
-+	 * SweetMali runs with COHERENCY_NONE.  The job slot's hardware
-+	 * start/end flush only empties GPU caches; it does not maintain this
-+	 * CPU's caches.  Clean + invalidate shared memory before the GPU
-+	 * reads CPU-written descriptors/shaders/vertices/textures and before
-+	 * the CPU reads GPU-written render targets.  The end-of-chain cache
-+	 * flush on the GPU side has run when completion is observed.
  	 */
  	__asm__ volatile ("dsb sy" : : : "memory");
 +	FlushPoC_Dcache();
  	wr(g_gpu, JS(js, JS_HEAD_NEXT), (uint32_t)jc);
  	wr(g_gpu, JS(js, JS_HEAD_NEXT) + 4, (uint32_t)(jc >> 32));
  	wr(g_gpu, JS(js, JS_AFFINITY_NEXT), g_shader);
-@@ -642,6 +651,7 @@ gpu_run(uint64_t jc, uint32_t req, uint32_t *status_out, uint64_t *us_out)
+@@ -871,6 +873,7 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
  	g_jobs++;
- 	if ((raw & done) && !(raw & err) && !(mmu & 1)) {
+ 	if ((raw & done) && !(raw & err) && !mmu) {
  		wr(g_gpu, JOB_INT_CLEAR, done);
 +		FlushPoC_Dcache();
  		if (status_out) {

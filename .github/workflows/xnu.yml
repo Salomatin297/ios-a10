@@ -271,6 +271,11 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'MALI_VM_MAX_TABLES' present '0172 per-VM page tables'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'as_forget_all' present '0172 reset clears AS bindings'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'one address space per user client' present '0172 VM/AS header'
+          # 0175 and 0176 were once silently skipped: their context predated
+          # 0172.  Check the final per-BO state so a skip can never pass again.
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'mali_bos_retain' present '0176 per-BO cache maintenance'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'FlushPoC_DcacheRegion(va, (size_t)bo->size)' present '0176 per-BO dc civac'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'FlushPoC_Dcache();' absent '0176 coarse full flush removed'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
