@@ -2346,8 +2346,10 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   the `/tmp` copy was removed, and `adb reboot` was issued once.
 - **Probe100** previously flashed sha256
   `3F24A6E69155AC319C3CED88DCF817D9E3A1B82FB1157E61A4C06A6369456F53`;
-  **probe102** last flashed sha256
+  **probe102** previously flashed sha256
   `A7886465AD2DAE56954E03E2FB07F9F8E020F6955879A0821DE7EB92B84369A9`;
+  **probe103** last flashed sha256
+  `83694DD0E2A0B4224F67C816F017D7C100CCFFE846193FFD5BA8E600CA4309B1`;
   **probe101** sha256
   `B7914AB5D2839AD47E150EC2F69D879DEA369C3684196FE29D2DD44D1927FB23`
   (`sweetmali=0`) remains unflashed.  `userdata`, GPT, recovery,
@@ -2417,8 +2419,13 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   white fullscreen test pattern and ignores userspace frames; no `sweetfb_bar`.
   Prediction: visible **white screen** means panel + backlight + kernel copy
   work and probe102 black means blank source; still-black screen points to
-  panel/backlight/final-copy, not proven which.  **Not flashed**; explicit
-  user confirmation required.  Flash only `boot` (`mmcblk0p15`), no
-  `userdata`, no other partitions, readback SHA256, one reboot.
+  panel/backlight/final-copy, not proven which.
+- **Flash 2026-12-09:** explicit user confirmation.  Source + pushed SHA256
+  `83694dd0e2a0b4224f67c816f017d7c100ccffe846193ffd5ba8e600ca4309b1`
+  (= `83694DD0E2A0B4224F67C816F017D7C100CCFFE846193FFD5BA8E600CA4309B1`); `dd` exactly `16,889,856` bytes; `sync`; readback SHA256
+  match; `/tmp` removed; `adb reboot`.  Flash only `boot` (`mmcblk0p15`);
+  no `userdata`, no other partitions, no `LastSystemVersion` change, no
+  DataMigration.  **Hardware result pending**; ADB was not checked after
+  reboot and no screen output was captured automatically.
   If still black, photo + pull probe103 log; if white, return to probe102
   with explicit confirmation and investigate blank source renderer.
