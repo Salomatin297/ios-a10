@@ -2311,7 +2311,7 @@ sgl_install_texfns(void)
 	}
 	for (size_t i = 0; i < sizeof(sgl_texfns) / sizeof(sgl_texfns[0]); i++) {
 		uint8_t fn = sgl_texfns[i].fn, uniforms = sgl_texfns[i].uniforms;
-		if (table[fn] != NULL || cases[fn] != 0xde) {
+		if (table[fn] != NULL) {
 			sweet_drm_log("sweetgl: texture function %#x: unexpected (%p %#x), not installed", fn,
 			    (void *)table[fn], cases[fn]);
 			continue;
