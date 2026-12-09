@@ -2290,3 +2290,61 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   SHA256/ADT/cmdline, then request explicit flash confirmation.  If the
   phone panics, photograph the bottom `SMP:` line and the top
   `SWEET EARLY PANIC:` text before rebooting.
+
+
+## Status 2026-12-09: probe102 built + offline-verified; NOT flashed
+
+- CI `xnu` run **48301986642** on `main` commit `11eedef` (on top of
+  `0aba5e6`) is green: `Build`, `Scan built kernel for ARMv8.1 LSE
+  instructions`, `Verify A10 port patches applied`, `A10 port markers OK`,
+  and artifact upload.  The earlier run `48170069518` for `0aba5e6` failed
+  only because `sweet_emmc.c` did not see `get_preemption_level()`; `11eedef`
+  adds an `extern int get_preemption_level(void);` matching `sweet_ufs.c`
+  (definition in `osfmk/arm/locks_arm.c`).  `xnu-kernel-only` was downloaded.
+- Kernel `kernel.development.sweet`, size 16,759,792 bytes, sha256
+  `0710461767adfae1f84cc4064b587a43b33c97926cabc3a64ec133a011e27c34`
+  (matches the artifact `SHA256SUMS`).  CI scanned 2,318,506 instruction
+  words in 4 Mach-O executable sections; no ARMv8.1 LSE.  CI verifies no LSE
+  (ldadd/cas/swp); ARMv8.0 has no LSE.  No separate 16 KiB-granule test
+  was run here; the A10 patch set uses 4 KiB pages.
+- probe102 `dist/boot-a10-probe102.img`, size 16,889,856 bytes, sha256
+  `A7886465AD2DAE56954E03E2FB07F9F8E020F6955879A0821DE7EB92B84369A9`.
+  TWRP `a10_probe102.zip`, sha256
+  `9DAB3A665F565E66C2A87C62EBA7DAD252E6045857FADDBC2B7C7658220C1738`;
+  inner `a10/images/boot.img` is byte-identical to the probe102 image.
+  Scratch `dist/payload-a10.bin`, sha256
+  `98DD938083DAC804931343EDE94B150377532B07DA87DC7374FF0DF0329A63F2`.
+- Built:
+  `tools/build_probe_smp.ps1 -Version 102 -Cpus 2 -Kernel
+  work/kernel-0173/kernel.development.sweet -Adt work/probe100-embedded.adt
+  -ExtraArgs 'sweet_mem4g=1 nointr_consio=1 a10audio=1 a10audio_diag=1
+  a10prof=15 a10prof_at=150 wqchk=0 sweetmali=1'`
+  `work/probe100-embedded.adt` was extracted from probe100 and is
+  byte-identical to `work/a10-fullram-4cpu.adt`.
+- **Only the kernel input changed vs probe100.**  probe100/probe102
+  cmdline match **byte-for-byte** (printed payload line; ordered token diff
+  empty); embedded ADT match **byte-for-byte**.  Cmdline includes
+  `cpus=2`, `sweet_mem4g=1`, `nointr_consio=1`, `sweetmali=1`,
+  `a10audio=1`, `a10audio_diag=1`, `a10prof=15`, `a10prof_at=150`,
+  `wqchk=0`, `sweetfb_noconsole=1`, fullscreen 1125x2436 fit, sweetlog,
+  `emmcw=1`, `emmcroot=userdata`, `rootrw=0`; no `sweetmali=0`.
+- Offline checks passed: `check_adt`, `check_payload`, `check_bootimg`,
+  `check_zip`, source self-check, shim self-check, payload-info check, ZIP
+  byte comparison, kernel SHA256, image SHA256.  Physical memory
+  `0x82000000 + 0x66F00000` (1647 MiB), end `0xE8F00000`.  CPU order for
+  `cpus=2`: `0x100,0x0`; `cpus=4` reserved: `0x100,0x0,0x1,0x101`.
+  Boot core MPIDR `0x100`.  `0x1` + `0x101` added only for `cpus=4`.
+  No other partitions.  `LastSystemVersion=20H392` (no DataMigration);
+  no `userdata` rewrite; probe101 `sweetmali=0` remains unflashed control.
+- Probe100 remains last **flashed** image, sha256
+  `3F24A6E69155AC319C3CED88DCF817D9E3A1B82FB1157E61A4C06A6369456F53`.
+  probe101 sha256
+  `B7914AB5D2839AD47E150EC2F69D879DEA369C3684196FE29D2DD44D1927FB23`
+  remains unflashed.  **Probe102 has NOT been flashed.**  Need explicit
+  user confirmation.  If confirmed, write **only `boot`** (`mmcblk0p15`),
+  keep everything else untouched, boot, then pull the sweet log.  If a
+  panic appears, photograph the bottom `SMP:` line and top
+  `SWEET EARLY PANIC:` before rebooting.  If probe102 hangs at
+  `ps: pset-locked`, capture `SMP: ps: spl` / `SMP: ps: pre-pset` /
+  `SMP: ps: pset-locked`; if it hangs after `pset_lock`, `SMP: ps: pset-locked`
+  was reached but `SMP: ps: state-ok` was not.
