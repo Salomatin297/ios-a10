@@ -2354,14 +2354,71 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   bootloader, modem, persist, stock backups, other partitions, and
   `LastSystemVersion=20H392` are unchanged by this flash.  No `userdata`
   rewrite.  No DataMigration.
-- **Hardware result pending.**  `adb devices` no longer lists a device
-  after reboot; no `SMP:` / `SWEET EARLY PANIC:` output was captured
-  automatically.  Full RAM, stable 2-core operation, GPU acceleration,
-  touch and power menu remain unconfirmed.  If a panic appears, photograph
-  the bottom `SMP:` line and top `SWEET EARLY PANIC:` before rebooting.
-  If probe102 hangs at probe100 `ps: locked`, capture `SMP: ps: spl` /
-  `SMP: ps: pre-pset` / `SMP: ps: pset-locked`; if it hangs after
-  `pset_lock`, `SMP: ps: pset-locked` was reached but `SMP: ps: state-ok`
-  was not.  If the phone returns to TWRP/recovery, pull the sweet log;
-  compare `ps: locked` / `ps: spl` / `ps: pre-pset` / `ps: pset-locked` /
-  `ps: state-ok` / `ps: pset-unlocked` / `ps: cpu-started` / `ps: idle`.
+- **Hardware result:** no Kernel Panic; black screen with backlight;
+  no Apple logo/interface; user reports no `SWEET EARLY PANIC`.  Details
+  and framebuffer/crash evidence in `### probe102 hardware result + probe103
+  diagnostic`.  Full RAM, stable 2-core operation, GPU acceleration, touch
+  and power menu remain unconfirmed.  SMP bringup diagnostic
+  `SMP: ps: pset-locked` / `SMP: ps: state-ok` no longer applies as blank:
+  probe102 passed those stages; see pulled sweet log.
+
+
+### probe102 hardware result + probe103 diagnostic
+
+- **probe102 hardware result:** phone does not enter Kernel Panic; it shows a
+  black screen with backlight instead of Apple logo/interface.  No
+  `SWEET EARLY PANIC` was shown.  Phone was returned to TWRP; sweet log pulled
+  read-only from `mmcblk0p32` to
+  `dist/logs/probe102/a10-sweetlog.txt`.  Log header `version=1`,
+  `ring=4194304`, `total=285679`, `seq=1149`; decoded body `285,679` bytes.
+- No `SWEET EARLY PANIC`, no `CRASH backboardd`, no `CRASH SpringBoard`, no
+  kernel panic lines.  `DumpPanic` runs but exits `status 256`; that does not
+  create a panic.  `SMP backboardd`, `SMP SpringBoard`, `SWEET SURF`, and
+  `SWEET FB` are present.  SpringBoard main thread is idle in
+  `UIApplication _run`; backboardd is active/idle dispatch, no renderer fatal.
+- `AppleCLCD` physical `720x1560`, presented `1125x2436`, `sweetfb_fit=1`.
+  `SWEET SURF backboardd create id ... 1125x2436 fmt 0x42475241
+  bpr 4608`, fullscreen `a 0,0 1125x2436 b 0,0 1125x2436`.
+  `SWEET FB` `fit copy 1125x2436 at 0,0 720x1560`.
+  But source frames are empty: `nz 0/56028`, `sum 0`, `max 00000000`,
+  `p0=pm=pe=00000000`, `fit copy px 00000000 -> 00000000`.  Framebuffer
+  output path runs; blank output means blank input surfaces at the captured
+  frames.  `fit rejects=0`; `fit copies` increase.
+- `backboardd display on/off`, `A10 BATTERY backlight on/off`, later
+  `display on` + `backlight on`.  No backlight-off persistence in the log;
+  user reports black screen **with backlight**.
+- Separate `CRASH PosterBoard sig 5`, symbolicated:
+  `-[PBFPosterExtensionDataStore _stateLock_setupSwitcherConfigurationForFirstTime]+0x7f8`
+  <- `_stateLock_updateExtensions...` <- `executeUpdate...` <-
+  `prewarmWithCompletion` <- `PBFPosterExtensionDataStoreXPCServiceGlue
+  server:prewarmWithCompletion` <- `PRSServer prewarmWithCompletion`;
+  `far=0x223fc7a40`; reason `ns 2 code 0x5`.  PosterBoard/wallpaper crash
+  is a real finding but **not proven** black-screen root cause; wallpaper is
+  deferred.  `DumpPanic`, `PosterBoard`, `AppleM2ScalerCSCDriver` observations
+  must not be conflated.
+- `AppleM2ScalerCSCDriver` is not found repeatedly; `AGXAccelerator` not
+  found; `IOAcceleratorES` match exists but carries no `MetalPluginName` /
+  `MetalPluginClassName`.  `sweetmali=1` publishes `SweetMali`, not an iOS
+  Metal plugin.  Absence of `AppleM2ScalerCSCDriver` is **not yet proven**
+  root cause.  Known-good probe40 comparison is inconclusive because its
+  kernel, RAM window, CPU count and cmdline differ, and its ring has
+  truncation/NUL/interleave artifacts.
+- **Probe103:** `dist/boot-a10-probe103.img`, size `16,889,856`, sha256
+  `83694DD0E2A0B4224F67C816F017D7C100CCFFE846193FFD5BA8E600CA4309B1`.
+  `a10_probe103.zip`, sha256
+  `689C3E1E1ED9EDD505AACE65D9B3B689F51CE62C2ED7CA190D794EEB568CF283`;
+  inner boot image byte-identical.  Same CI `48301986642` kernel sha256
+  `0710461767adfae1f84cc4064b587a43b33c97926cabc3a64ec133a011e27c34`;
+  no new kernel changes.  `sweetfb_test=1` appended; ordered diff vs
+  probe102 has no removals and only `sweetfb_test=1` added.  ADT byte-for-byte
+  match; `0x82000000 + 0x66F00000`; `cpus=2`; CPU `0x100,0x0`; `sweetmali=1`.
+  `check_adt` (input ADT), `check_payload`, `check_bootimg`, `check_zip`,
+  source/shim self-check, SHA256, ZIP match passed.  Probe103 renders one
+  white fullscreen test pattern and ignores userspace frames; no `sweetfb_bar`.
+  Prediction: visible **white screen** means panel + backlight + kernel copy
+  work and probe102 black means blank source; still-black screen points to
+  panel/backlight/final-copy, not proven which.  **Not flashed**; explicit
+  user confirmation required.  Flash only `boot` (`mmcblk0p15`), no
+  `userdata`, no other partitions, readback SHA256, one reboot.
+  If still black, photo + pull probe103 log; if white, return to probe102
+  with explicit confirmation and investigate blank source renderer.
