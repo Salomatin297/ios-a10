@@ -100,7 +100,7 @@ sweetgl_init(void)
 			 * for texture coordinates and corner shapes; fp16 is not (App
 			 * Library pod corners/backdrops, the wallpaper "+").
 			 */
-			setenv("PAN_MESA_DEBUG", "nofp16,linear", 0);
+			setenv("PAN_MESA_DEBUG", "nofp16", 0);
 			/* CA asks for an ES 3 context; panfrost v6 lists ES 3.1 */
 			setenv("MESA_GLES_VERSION_OVERRIDE", "3.1", 0);
 			/* panfrost fills opts from opt_info (no xmlconfig: defaults) */
