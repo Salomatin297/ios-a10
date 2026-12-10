@@ -2789,7 +2789,7 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   `48592367929`, `48598162608` runner acquisition; `48591900509`
   cancelled in favor of a sharpened retry. `48595829433` independently
   passed `work/verify_probe117_kernel.py`.
-- **Probe117 built, not flashed.** Kernel
+- **Probe117 built.** Kernel
   `4418A4F1228F177FC228F25FE02B7650AC8658F7A6CB30DCB00C8659CA24ED06`
   (16,760,752 B); `dist/boot-a10-probe117.img`
   `D8B46889C8848905CF29D2B2C6CF88A580CD1CCECBD963F7C147DF7D38FBBE5E`
@@ -2802,6 +2802,16 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   `sweetfb_fit=1`; `sweetfb_stats=8`; 1125x2436; `sweet_mem4g=1`;
   `sweetmali=1`; `CA_ENABLE_OGL=1`. Boot inner-image compare, payload,
   ZIP, LSE scans and full host suite (51) pass; verifier PASS. Source
-  artifacts `work/probe117-final-artifacts.json`. No `boot`, ramdisk or
-  other partition was written. Flashing probe117 needs explicit
-  confirmation; after testing restore `10AD...`.
+  artifacts `work/probe117-final-artifacts.json`.
+- **Probe117 flashed 2026-12-10** with explicit user confirmation
+  ("Прошивай"). Only `/dev/block/by-name/boot` (`mmcblk0p15`) was
+  written. probe116 `20CB7F70...` was confirmed on `boot` first. The
+  16,887,808-byte `boot-a10-probe117.img` was copied to
+  `/tmp/boot-probe117.img`, written with `dd bs=4096 conv=fsync`, `sync`
+  called, and `/tmp/boot-probe117.img` removed. Readback of the first
+  16,887,808 bytes matches `D8B46889...`. An initial `adb offline` was
+  recovered by restarting the local adb server; no reboot was sent before
+  readback match. Device rebooted to iOS. Runtime result not observed.
+  No ramdisk (so padded `2B801BC4...` untouched), `D:`, GPT, recovery,
+  bootloader, modem, persist, backups or other partition was written.
+  After testing restore ramdisk region `10ADA8F9...`.
