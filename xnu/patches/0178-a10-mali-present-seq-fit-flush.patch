@@ -1,0 +1,288 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 330f2a7..04d4f8e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -40,6 +40,11 @@
+ extern "C" void a10_backlight_set(int on); /* bsd/dev/a10_battery.c (LM3632) */
+ /* SweetMali.cpp: all queued GPU jobs done, completion flushes included. */
+ extern "C" void sweet_mali_wait_idle(void);
++/* SweetMali.cpp: job sequence of the last submit / wait for one sequence. */
++extern "C" uint64_t sweet_mali_seq(void);
++extern "C" void sweet_mali_wait_seq(uint64_t seq);
++/* osfmk/arm64 caches: clean+invalidate the CPU lines covering a range. */
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -169,6 +174,8 @@
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint64_t      fPendingSeq;     /* Mali jobs queued with that swap */
++	uint64_t      fPresentSeq;     /* Mali jobs this presentation waits for */
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+@@ -241,6 +248,8 @@
+ 	}
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
++	fPendingSeq = 0;
++	fPresentSeq = 0;
+ 	/*
+ 	 * sweetfb_w/sweetfb_h override the logical panel independently of the
+ 	 * physical 720x1560 framebuffer.  The native panel size is the default;
+@@ -390,6 +399,8 @@
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++			/* Pin the GPU jobs that produced this record. */
++			fb->fPresentSeq = fb->fPendingSeq;
+ 			fb->fDirty = false;
+ 		}
+ 	}
+@@ -463,6 +474,9 @@
+ static uint32_t sweet_fb_frames_logged;
+ static uint32_t sweet_fb_pix_logged;
+ static uint32_t sweet_fb_fit_logged;
++static uint32_t sweet_fb_geom_logged;
++static uint32_t sweet_fb_flush_logged;
++static uint32_t sweet_fb_panel_dumped;
+ 
+ #define SFD_COLS 64
+ #define SFD_ROWS 96
+@@ -559,6 +573,12 @@
+ 	}
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	/*
++	 * The compositor queues its rendering jobs before it swaps.  Record
++	 * the sequence now: present() must wait for those jobs, but not for
++	 * frames submitted after this swap (that starved the panel copy).
++	 */
++	fPendingSeq = sweet_mali_seq();
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+@@ -570,22 +590,27 @@
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	uint64_t seq = fPresentSeq;
+ 
+ 	/*
+-	 * The compositor hands us a surface id while its GPU jobs may still be
+-	 * running.  present() copies from that surface on the vsync timer, so
+-	 * without this wait it can read a half-drawn frame (doubled clock,
+-	 * torn layers).  The Mali worker flushes each job's BO cache lines
+-	 * after completion, so an idle queue also makes the CPU copy coherent.
+-	 * No framebuffer or Mali lock is held here.
++	 * Wait for the GPU jobs that produced this record, and only those.
++	 * sweet_mali_wait_idle() waited for every job queued by the time the
++	 * vsync timer fired, including later frames; under load that stalled
++	 * the panel copy for seconds.  fPresentSeq was captured by swap().
++	 * The idle fallback keeps the old behaviour when the queue is off.
+ 	 */
+-	sweet_mali_wait_idle();
++	if (seq != 0) {
++		sweet_mali_wait_seq(seq);
++	} else {
++		sweet_mali_wait_idle();
++	}
+ 
+ 	if (sweet_fb_frames_logged < 8) {
+ 		sweet_fb_frames_logged++;
+-		IOLog("SWEET FB: frame %u mask 0x%x ids %u %u %u %u\n",
++		IOLog("SWEET FB: frame %u mask 0x%x ids %u %u %u %u seq %llu\n",
+ 		    get32(rec, 0x50), mask, get32(rec, 0x54), get32(rec, 0x58),
+-		    get32(rec, 0x5c), get32(rec, 0x60));
++		    get32(rec, 0x5c), get32(rec, 0x60),
++		    (unsigned long long)seq);
+ 	}
+ 
+ 	if (!fConsolePaused) {
+@@ -622,6 +647,14 @@
+ 			}
+ 			if (sh0 == 0) {
+ 				sh0 = s->height;
++			}
++			if (sweet_fb_geom_logged < 16) {
++				sweet_fb_geom_logged++;
++				IOLog("SWEET FB: geom %u %ux%u bpr %u off %u bpe %u elem %ux%u planes %u cache %u len %llu\n",
++				    id, s->width, s->height, s->bytesPerRow,
++				    s->offset, s->bytesPerElement, s->elementWidth,
++				    s->elementHeight, s->planeCount, s->cacheMode,
++				    (unsigned long long)slen);
+ 			}
+ 			if (sbase != 0 && s->bytesPerRow != 0 && sx >= 0 && sy >= 0 &&
+ 			    (uint32_t)sx + sw0 <= s->width &&
+@@ -635,6 +668,32 @@
+ 				memcpy(&pe, base +
+ 				    (uint64_t)(sy + sh0 - 1) * s->bytesPerRow +
+ 				    (uint64_t)(sx + sw0 - 1) * 4, 4);
++				/*
++				 * The job BO list is only a hint: flush the
++				 * presented surface itself, after waiting for
++				 * its sequence, so a render target missing
++				 * from that list is still read coherently.
++				 */
++				FlushPoC_DcacheRegion(sbase, (size_t)slen);
++				uint32_t q0 = 0, qm = 0, qe = 0;
++				memcpy(&q0, base + (uint64_t)sy * s->bytesPerRow +
++				    (uint64_t)sx * 4, 4);
++				memcpy(&qm, base +
++				    (uint64_t)(sy + sh0 / 2) * s->bytesPerRow +
++				    (uint64_t)(sx + sw0 / 2) * 4, 4);
++				memcpy(&qe, base +
++				    (uint64_t)(sy + sh0 - 1) * s->bytesPerRow +
++				    (uint64_t)(sx + sw0 - 1) * 4, 4);
++				if ((p0 != q0 || pm != qm || pe != qe) &&
++				    sweet_fb_flush_logged < 8) {
++					sweet_fb_flush_logged++;
++					IOLog("SWEET FB: flush surface %u len %llu px %08x/%08x/%08x -> %08x/%08x/%08x\n",
++					    id, (unsigned long long)slen, p0, pm, pe,
++					    q0, qm, qe);
++				}
++				p0 = q0;
++				pm = qm;
++				pe = qe;
+ 				if (sweet_fb_stats_logged < sweet_fb_stats) {
+ 					uint32_t nz = 0, ns = 0, maxv = 0;
+ 					uint64_t sum = 0;
+@@ -692,6 +751,10 @@
+ 		    s->bytesPerRow != 0) {
+ 			const uint8_t *dbase = (const uint8_t *)(s->kernelAddress() + s->offset);
+ 			uint32_t dw = s->width, dh = s->height, dbpr = s->bytesPerRow;
++			uint64_t dlen = s->memory ? (uint64_t)s->memory->getLength() : 0;
++			if (dlen != 0) {
++				FlushPoC_DcacheRegion(s->kernelAddress(), (size_t)dlen);
++			}
+ 			sweet_fb_dumped++;
+ 			sweet_fb_dump_surface(id, dbase, dw, dh, dbpr);
+ 		}
+@@ -723,6 +786,7 @@
+ 			    sx >= 0 && sy >= 0 &&
+ 			    sw <= (int32_t)s->width - sx && sh <= (int32_t)s->height - sy &&
+ 			    src != 0 && bpe == 4 && s->memory != NULL &&
++			    s->elementWidth == 1 && s->elementHeight == 1 &&
+ 			    last <= s->memory->getLength() && x1 > x0 && y1 > y0) {
+ 				/*
+ 				 * Nearest neighbour with 16.16 fixed point source
+@@ -752,9 +816,10 @@
+ 			} else {
+ 				if (sweet_fb_fit_logged < 8) {
+ 					sweet_fb_fit_logged++;
+-					IOLog("SWEET FB: fit reject sw %d sh %d sx %d sy %d d %d,%d %dx%d p %d,%d %dx%d src %llu bpe %u len %llu last %llu\n",
++					IOLog("SWEET FB: fit reject sw %d sh %d sx %d sy %d d %d,%d %dx%d p %d,%d %dx%d src %llu bpe %u elem %ux%u len %llu last %llu\n",
+ 					    sw, sh, sx, sy, dx, dy, w, h, pdx, pdy, pw, ph,
+ 					    (unsigned long long)src, bpe,
++					    s->elementWidth, s->elementHeight,
+ 					    s->memory ? (unsigned long long)s->memory->getLength() : 0ULL,
+ 					    (unsigned long long)last);
+ 				}
+@@ -812,6 +877,39 @@
+ 			}
+ 		}
+ 		s->release();
++	}
++	/*
++	 * One-shot dump of the panel itself (0xEC000000): after the wait,
++	 * the surface flush and the fit copy, this is what the display link
++	 * scans out.  The luminance map exposes diagonal shear; the raw rows
++	 * expose a one-pixel comb that the downscaled map would alias away.
++	 */
++	if (!sweet_fb_panel_dumped && sweet_fb_fit_copies != 0 && fPixels != 0) {
++		static const uint32_t rows[] = { 60, 600, 1218, 1500 };
++		static const char hexdig[] = "0123456789abcdef";
++		char hex[40 * 9 + 1];
++		char *p;
++		sweet_fb_panel_dumped = 1;
++		IOLog("SWEET FB: panel dump after first fit copy 0x%llx %ux%u stride %u fc %u\n",
++		    (unsigned long long)fPhys, fWidth, fHeight, fRowBytes,
++		    sweet_fb_fit_copies);
++		sweet_fb_dump_surface(fSurface ? fSurface->id : 0,
++		    (const uint8_t *)fPixels, fWidth, fHeight, fRowBytes);
++		for (unsigned int r = 0; r < sizeof(rows) / sizeof(rows[0]) &&
++		    rows[r] < fHeight; r++) {
++			const uint32_t *row = (const uint32_t *)
++			    (fPixels + (uint64_t)rows[r] * fRowBytes);
++			p = hex;
++			for (uint32_t x = 0; x < 40; x++) {
++				uint32_t v = row[x];
++				*p++ = ' ';
++				for (int shift = 28; shift >= 0; shift -= 4) {
++					*p++ = hexdig[(v >> shift) & 0xf];
++				}
++			}
++			*p = '\0';
++			IOLog("SWEET FB: panel row %u%s\n", rows[r], hex);
++		}
+ 	}
+ 	if (sweet_fb_bar && fPixels != 0) {
+ 		/* sweetfb_bar: 24 green rows at the top prove that the panel copy
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index accd9d6..0a87b85 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -952,6 +952,8 @@
+ static bool g_q_on;
+ static uint64_t g_q_t0, g_q_busy_us, g_q_max_us;
+ static uint32_t g_q_n, g_q_frag, g_q_failed, g_q_failed_total;
++static uint64_t g_flush_calls, g_flush_surface_bos;
++static uint32_t g_flush_surface_logged, g_flush_job_logged;
+ 
+ static void
+ mali_queue_worker(__unused void *arg, __unused int wres)
+@@ -1001,10 +1003,12 @@
+ 		if (ns >= 2000000000ull) {
+ 			IOLog("SWEET MALI: queue %llu ms: %u jobs (%u fragment, "
+ 			    "%u failed), GPU busy %llu ms (max job %llu ms), "
+-			    "%u jobs and %u faults since boot\n",
++			    "%u jobs and %u faults since boot, surface bos %llu, "
++			    "flush calls %llu\n",
+ 			    ns / 1000000, g_q_n, g_q_frag, g_q_failed,
+ 			    g_q_busy_us / 1000, g_q_max_us / 1000, g_jobs,
+-			    g_faults);
++			    g_faults, (unsigned long long)g_flush_surface_bos,
++			    (unsigned long long)g_flush_calls);
+ 			g_q_t0 = 0;
+ 			g_q_n = g_q_frag = g_q_failed = 0;
+ 			g_q_busy_us = g_q_max_us = 0;
+@@ -1172,9 +1176,12 @@
+ static void
+ mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
+ {
++	uint32_t surfaces = 0;
++
+ 	if (bos == NULL || nbo == 0) {
+ 		return;
+ 	}
++	g_flush_calls++;
+ 	for (uint32_t i = 0; i < nbo; i++) {
+ 		SweetMaliBO *bo = bos[i];
+ 		if (bo == NULL || bo->md == NULL || bo->size == 0) {
+@@ -1194,10 +1201,24 @@
+ 			va = (vm_offset_t)bo->kernelMap->getVirtualAddress();
+ 		}
+ 
++		if (bo->surface != NULL) {
++			surfaces++;
++			g_flush_surface_bos++;
++		}
+ 		if (va != 0) {
+ 			/* Kernel CPU VA, not bo->gpuVA; FlushPoC_DcacheRegion uses dc civac. */
+ 			FlushPoC_DcacheRegion(va, (size_t)bo->size);
+ 		}
++		if (bo->surface != NULL && g_flush_surface_logged < 8) {
++			g_flush_surface_logged++;
++			IOLog("SWEET MALI: flush surface bo id %u %llu bytes va 0x%llx\n",
++			    bo->surface->id, (unsigned long long)bo->size,
++			    (unsigned long long)va);
++		}
++	}
++	if (g_flush_job_logged < 8) {
++		g_flush_job_logged++;
++		IOLog("SWEET MALI: flush job %u bos, %u surface\n", nbo, surfaces);
+ 	}
+ }
+ 

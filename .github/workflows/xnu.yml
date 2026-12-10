@@ -283,6 +283,13 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_mali_wait_idle();' present '0177 present waits for GPU'
           need dxb/xnu/osfmk/arm64/sweet_early.c 'sweet_early_flush_px' present '0177 early framebuffer flush'
           need dxb/xnu/osfmk/console/video_console.c 'Boot-logo/progress rectangles' present '0177 progress blit flush'
+          # 0178: wait for the frame's own sequence instead of the whole
+          # queue, flush the presented surface, and expose tiling/stride.
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'fPendingSeq = sweet_mali_seq();' present '0178 swap captures frame sequence'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_mali_wait_seq(seq);' present '0178 present waits for its frame'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion(sbase, (size_t)slen);' present '0178 surface flush before fit copy'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 's->elementWidth == 1 && s->elementHeight == 1' present '0178 tiled surfaces rejected'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'flush surface bo id %u' present '0178 surface BO diagnostic'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1

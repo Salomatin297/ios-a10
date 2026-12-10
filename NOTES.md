@@ -2667,3 +2667,70 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   After testing, restore the verified original region
   `work/a10-ramdisk-before-probe109-64m.bin` (SHA256 `10ADA8F9...`) with
   `--restore` in TWRP.
+
+## 2026-12-10: probe115 hardware result; probe116 prepared - per-frame wait + surface flush
+
+### probe115 on device
+
+- Boot `4E5554C5...` (kernel `30770FCA...`) with the padded
+  `2B801BC4...` sweetgl dylib in the ramdisk. TWRP serial
+  `RZ8MB1G0SCV`.
+- Mali: **1268 jobs, 0 faults, 0 failed**; every submit uses the 256-BO
+  `structureInput` ABI, no `0xfffffecd`. SpringBoard renders: `prog 69`
+  draws 465x465 icons at `(69,213)` and `(591,213)`.
+- Presentation collapses while the worker keeps running: `SWEET FB`
+  windows show 0 or single-digit presents (probe114: ~3/s), then long
+  `0 swaps / 0 presents` stretches. `present()` ran
+  `sweet_mali_wait_idle()`, which snapshots `g_q_submitted` on the vsync
+  timer and waits for every frame submitted by then, not just the frame
+  being copied.
+- Geometry: the user photo shows the comb and diagonal row shift again.
+  The first eight surface stats are identical to probe114
+  (`nz 56028/56028 sum 15941476 max d0bfcf77 clock 6d6d4b4e`), so the
+  early-frame content is not a new 0177 regression. probe114's 8th stat
+  turns white (`sum 919944 max ffe7e7e7`); probe115 stays on the old
+  frame because the copy stalls. `prog 69` before/after samples are flat
+  colours, so the comb is already in the GPU-rendered surface/cache, not
+  added by the fit loop.
+- 0177's fit branch did not check `elementWidth/Height` (the non-fit
+  branch does), so a tiled surface would be read as linear.
+  `mali_flush_bos()` flushes every BO with a buffer VA or cached
+  `kernelMap`, but the logs did not prove that the render target
+  (surface 2/3) appears in each job's handle list.
+
+### 0178 / probe116
+
+- `xnu/patches/0178-a10-mali-present-seq-fit-flush.patch` (10,808 B),
+  incremental after 0177, only `SweetFramebuffer.cpp` and
+  `SweetMali.cpp`:
+  - `swap()` records `fPendingSeq = sweet_mali_seq()`; the vsync timer
+    copies it to `fPresentSeq`; `present()` calls
+    `sweet_mali_wait_seq(seq)` and keeps `sweet_mali_wait_idle()` only as
+    the queue-off fallback (the old CI marker still sees the text).
+  - `present()` flushes the presented surface itself
+    (`FlushPoC_DcacheRegion(sbase, slen)`) before sampling/dump/fit copy
+    and logs before/after pixels.
+  - logs `geom` (bytesPerRow, bytesPerElement, elementWidth/Height,
+    planes, cache mode); the fit branch now rejects tiled surfaces and
+    its reject line prints `elem %ux%u`; dumps the panel once
+    (`0xEC000000`: 64x96 luminance map + four raw 40-pixel rows).
+  - `mali_flush_bos()` counts surface BOs, logs the first 8
+    `flush surface bo id ...` and `flush job N bos, S surface` lines, and
+    the 2 s queue summary adds `surface bos` / `flush calls`.
+- Host tests `tests/test_a10_fitcopy_geometry.py` (12 tests) port the
+  exact fixed-point loop: linear bpr 4608 keeps vertical lines on one
+  column for every row and rectangle edges straight; reading the same
+  buffer with bpr 4500 shears; 16x16 tile-major read as linear loses the
+  line on most rows and drifts >8 px. Full suite: 46 pass.
+- Visual comparison `work/probe116-fitcopy-sim.png` (four 720x1560
+  panels): linear 4608 correct, 4500 diagonal shear, tiled comb, detiled
+  correct.
+- Patch applies cleanly to the post-0177 tree; the applied tree matches
+  `work/patchgen-0178/final` byte-for-byte.
+- CI markers added; `sweet_mali_wait_idle();` fallback keeps the 0177
+  marker green.
+- **Not built, not flashed.** Next: commit/push, dispatch xnu CI, verify
+  0178 applied (no `Skipping patch`), build
+  `dist/boot-a10-probe116.img`, run offline checks, then ask for explicit
+  flash confirmation. After testing restore the ramdisk region to
+  `10ADA8F9...`.
