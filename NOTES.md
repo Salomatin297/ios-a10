@@ -2844,10 +2844,17 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   output cache flush inherited from 0179 intact. Source-level verification
   confirms scaled + non-fit scalar `dst` stores. (Linked disasm vector
   stores in `present`, if any, are stack temporaries; no panel `memcpy`.)
-- **Probe118 built, not flashed.** Flash confirmation received, but the
-  flash attempt found no device in ADB or fastboot; no `boot` or other
-  partition was written. Requires TWRP recovery + ADB, then re-run.
-  Kernel `F8DAE679C2BE9427F5FA8B454789E2136F3386BA294383B6566EB0A17380DA04`
+- **Probe118 flashed 2026-12-10** with explicit user confirmation.
+  Device in TWRP recovery. Only `/dev/block/by-name/boot`
+  (`mmcblk0p15`) was written. probe117 `D8B46889...` was confirmed on
+  `boot` first. The 16,887,808-byte `boot-a10-probe118.img` was copied
+  to `/tmp/boot-probe118.img`, written with `dd bs=4096 conv=fsync`,
+  `sync`, then temp removed. Readback of the first 16,887,808 bytes
+  matches `268F3420...`. Device rebooted to iOS; runtime not observed.
+  No ramdisk, `D:`, GPT, recovery, bootloader, modem, persist, backups
+  or other partition was written. An earlier blocked attempt found no
+  ADB/fastboot device; it wrote nothing. Kernel
+  `F8DAE679C2BE9427F5FA8B454789E2136F3386BA294383B6566EB0A17380DA04`
   (16,760,752 B); `dist/boot-a10-probe118.img`
   `268F3420D98B483B7AED068A46EB670A834C3CF70C8F014CFA52B318181DECEA`
   (16,887,808 B); `dist/a10_probe118.zip`
@@ -2859,5 +2866,5 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   `sweetfb_fit=1`; `sweetfb_stats=8`; 1125x2436; `sweet_mem4g=1`;
   `sweetmali=1`; `CA_ENABLE_OGL=1`. Boot inner-image compare, payload,
   ZIP, LSE scans and full host suite (55) pass. Source artifacts
-  `work/probe118-final-artifacts.json`. No partition writes. Flashing
-  probe118 needs explicit confirmation; after testing restore `10AD...`.
+  `work/probe118-final-artifacts.json`. No other partitions were written.
+  After testing restore `10AD...`.
