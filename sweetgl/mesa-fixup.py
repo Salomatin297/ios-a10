@@ -146,5 +146,28 @@ panfrost_bo_munmap(struct panfrost_bo *bo)
           "perf thread scheduling",
           marker="sweetgl: Darwin has no sched_setscheduler")
 
+    # 6. sweetgl panel output: IOSurface pixels are strictly linear BGRA.
+    # Never pick tiles, AFBC/AFRC or another modifier for render targets or
+    # imported IOSurfaces, even if the caller supplies one.
+    patch(m / "src/gallium/drivers/panfrost/pan_resource.c",
+"""   uint64_t mod = whandle->modifier == DRM_FORMAT_MOD_INVALID
+                     ? DRM_FORMAT_MOD_LINEAR
+                     : whandle->modifier;
+""",
+"""   /* sweetgl: imported IOSurfaces are linear, never tiled/AFBC. */
+   uint64_t mod = DRM_FORMAT_MOD_LINEAR;
+""",
+          "force IOSurface imports linear")
+
+    patch(m / "src/gallium/drivers/panfrost/pan_resource.c",
+"""   uint64_t chosen_mod = modifier != DRM_FORMAT_MOD_INVALID
+                            ? modifier
+                            : panfrost_best_modifier(screen, pres, fmt);
+""",
+"""   /* sweetgl: no tiles/AFBC; match the linear IOSurface layout. */
+   uint64_t chosen_mod = DRM_FORMAT_MOD_LINEAR;
+""",
+          "force render targets linear")
+
 if __name__ == "__main__":
     main()
