@@ -2748,6 +2748,11 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   (6,123,324 B). Payload `6CE6300E...`; ADT check: dram
   `0x82000000+0x66F00000`, `cpus=2 -> 0x100+0x0`; boot inner-image
   compare OK; ZIP marker `#A10PROBE116`.
-- **Built, not flashed.** Awaiting explicit confirmation. Flash the
-  kernel and keep the installed padded sweetgl dylib `2B801BC4...` in
-  the ramdisk. After testing restore the ramdisk region to `10ADA8F9...`.
+- **Flashed 2026-12-10** with explicit user confirmation: only
+  `/dev/block/by-name/boot` (`mmcblk0p15`) was written. Device readback
+  of the first 16,887,808 bytes matched
+  `20CB7F702281E350E8E9C266486C370630F3564C09A0DC2ED18BC02F992EF324`;
+  the previous probe115 image was confirmed on the partition first
+  (`4E5554C5...`). The installed padded sweetgl dylib `2B801BC4...` was
+  left untouched. Device rebooted to iOS; runtime result not observed
+  yet. After testing restore the ramdisk region to `10ADA8F9...`.
