@@ -2844,8 +2844,10 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   output cache flush inherited from 0179 intact. Source-level verification
   confirms scaled + non-fit scalar `dst` stores. (Linked disasm vector
   stores in `present`, if any, are stack temporaries; no panel `memcpy`.)
-- **Probe118 built, not flashed.** Kernel
-  `F8DAE679C2BE9427F5FA8B454789E2136F3386BA294383B6566EB0A17380DA04`
+- **Probe118 built, not flashed.** Flash confirmation received, but the
+  flash attempt found no device in ADB or fastboot; no `boot` or other
+  partition was written. Requires TWRP recovery + ADB, then re-run.
+  Kernel `F8DAE679C2BE9427F5FA8B454789E2136F3386BA294383B6566EB0A17380DA04`
   (16,760,752 B); `dist/boot-a10-probe118.img`
   `268F3420D98B483B7AED068A46EB670A834C3CF70C8F014CFA52B318181DECEA`
   (16,887,808 B); `dist/a10_probe118.zip`
