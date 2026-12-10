@@ -2605,3 +2605,65 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   0177 appears as applied (no `Skipping patch`), build probe115, then ask for
   explicit confirmation before flashing `boot` and writing the ramdisk
   region.
+
+
+## 2026-12-10: probe115 built offline - CI 0177 applied, new BO ABI
+
+- Commit `0f1647a` pushed to `diag/surface-dump-probe112`; xnu CI
+  `48562791767` **green**. The build log shows `Applying patch ...
+  0177-a10-mali-structure-input-present-sync.patch` and no skip for
+  0175/0176/0177; "Verify A10 port patches applied" is green with
+  `ok 0177 structureInput BO array`, `0177 structureInput parser`,
+  `0177 cached kernel map`, `0177 queue wait wrapper`, `0177 present waits
+  for GPU`, `0177 early framebuffer flush`, `0177 progress blit flush`
+  and `A10 port markers OK`.
+- Kernel `work/ci48562791767/kernel.development.sweet`, 16,760,248 bytes,
+  SHA256 `30770FCA493946A3144A743EC39462D27643A5173CF35160104BC25AD9C184F9`.
+- sweetgl CI `48563053132` **green**. Artifact `work/sweetgl-0f1647a/`:
+  padded `sweetgl.dylib` 67,108,864 bytes SHA256
+  `2B801BC4E3D820C51ABE4804E14E5B4800111849AE49D74F906027A8433ED9C7`;
+  unpadded `sweetgl-unpadded.dylib` 20,433,360 bytes SHA256
+  `CD7FF65131D1DC65E2D38D63498672A5F224AE68A20A01059DC80AE9F7D8CB21`.
+  The padded file is the unpadded image followed by 46,675,504 zero bytes.
+  The new ABI is in the binary: the string
+  `sweetgl: submit %u bos exceeds limit %u` is present.
+- `work/verify_probe115_kernel.py` adjusted for optimizer inlining:
+  `mali_flush_bos`, `sweet_early_flush_px` and `sweet_early_flush` have no
+  symbols in this build. Proof from the linked code: `gpu_run` reaches
+  `FlushPoC_DcacheRegion` exactly twice and never the coarse
+  `FlushPoC_Dcache`; `mali_bos_retain` is `PKv` (not `PKy`);
+  `externalMethod` calls it twice and compares against `0x100`;
+  `sweet_mali_wait_idle` calls `mali_queue_idle`; `AppleCLCD::present`
+  calls `sweet_mali_wait_idle`; `vc_blit_rect` and `sweet_early_mark`,
+  `sweet_early_status`, `sweet_early_panic` all reach
+  `FlushPoC_DcacheRegion`. `PASS: probe115 kernel contains the 0177
+  changes`.
+- probe115 built with `work/build_probe115.py` (template probe114, old
+  `19EB96E0` padded dylib not reused):
+  - payload `work/probe115/payload-a10.bin`, 16,757,872 bytes SHA256
+    `855C6949B3B19A0C44E012822DC8D6B4256FB8954FE80F46369A34943FF39F27`;
+  - Image `work/probe115/Image`, 16,884,880 bytes SHA256
+    `ABDC5BDEA5C5EED14115FAC81B1EABE0D1C8A138D738092948656B09E0270BD8`;
+  - `dist/boot-a10-probe115.img`, 16,887,808 bytes SHA256
+    `4E5554C51A242BB93E4F8BF52CBBE418F81A8FBC1AA2687EB1C8A72975EBF3F1`;
+  - `dist/a10_probe115.zip`, 6,121,732 bytes SHA256
+    `3D5A8F0D700FAB188CDFA4C0B4785FD2B063524467E6C50173BED34FE8BD10D6`;
+  - report `work/probe115-final-artifacts.json`.
+- Offline checks pass: `check_adt` (`0x82000000 + 0x66F00000` ->
+  `0xE8F00000`; first CPUs `0x100,0x0,0x1,0x101`), `check_payload`,
+  `check_bootimg`, `check_zip`, boot/Image/payload SHA256, inner Image
+  byte compare, ZIP `a10/images/boot.img` byte-identical to the dist boot,
+  `#A10PROBE115` updater script, 602-byte cmdline with `cpus=2`,
+  `1125x2436@3`, `sweetfb_fit=1`, `sweet_mem4g=1`, `sweetmali=1`,
+  `CA_ENABLE_OGL=1`; LSE scan PASS (0 matches). The `shim image ... outside
+  the kernel RAM window` line is the long-standing informational note (the
+  shim runs at `0x10008000`, outside the physical kernel RAM window).
+- **Not flashed.** Nothing written, no reboot. probe115 needs both the new
+  kernel and the new padded dylib: flash `boot-a10-probe115.img` and write
+  `work/sweetgl-0f1647a/sweetgl.dylib` into the first 64 MiB of
+  `arm64SURamDisk.dmg` (currently the old `19EB96E0` padded dylib) in the
+  same TWRP session:
+  `python tools/a10_install_sweetgl.py --dylib work/sweetgl-0f1647a/sweetgl.dylib --flash dist/boot-a10-probe115.img`.
+  After testing, restore the verified original region
+  `work/a10-ramdisk-before-probe109-64m.bin` (SHA256 `10ADA8F9...`) with
+  `--restore` in TWRP.
