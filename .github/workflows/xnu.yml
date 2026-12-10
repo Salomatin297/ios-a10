@@ -293,7 +293,7 @@ jobs:
           # 0179: cache-line maintenance for every copy, using one
           # persistent map per BO.  The panel write must not stay in
           # write-combined/stale lines before the display scans it.
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);' present '0179 panel flush after fit copy'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight \* fRowBytes);' present '0179 panel flush after fit copy'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(kIOMapWriteCombineCache);' present '0179 cached map for every BO'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (bo->kernelMap != NULL) {' present '0179 flush prefers kernel map'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'buffer->getBytesNoCopy() != NULL' present '0179 buffer fallback is guarded'
