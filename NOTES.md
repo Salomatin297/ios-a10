@@ -2729,8 +2729,25 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   `work/patchgen-0178/final` byte-for-byte.
 - CI markers added; `sweet_mali_wait_idle();` fallback keeps the 0177
   marker green.
-- **Not built, not flashed.** Next: commit/push, dispatch xnu CI, verify
-  0178 applied (no `Skipping patch`), build
-  `dist/boot-a10-probe116.img`, run offline checks, then ask for explicit
-  flash confirmation. After testing restore the ramdisk region to
-  `10ADA8F9...`.
+- Commit `353939c` pushed to `diag/surface-dump-probe112`; xnu CI
+  `48575901246` dispatched 2026-12-10T15:05:43Z and finished **success**
+  in 6m3s. Log shows `Applying patch .../0178-...` (the only skipped
+  patches are the long-standing upstream ones), all five 0178 markers
+  `ok`, and `A10 port markers OK`.
+- Kernel `23B696B5C71EAEC6F1077BA65693A489DE1C5BC5005E9B3C980C20EEEB6C1618`
+  (16,760,752 B). `work/verify_probe116_kernel.py` passes every check:
+  swap captures `sweet_mali_seq`, present calls `sweet_mali_wait_seq`
+  with the idle fallback, present flushes the surface, both
+  `mali_flush_bos` call sites retain per-BO `FlushPoC_DcacheRegion`
+  (now out of line, one region call in the callee), 0177 ABI intact.
+  LSE scan: 0 matches.
+- Built `dist/boot-a10-probe116.img`
+  `20CB7F702281E350E8E9C266486C370630F3564C09A0DC2ED18BC02F992EF324`
+  (16,887,808 B) and `dist/a10_probe116.zip`
+  `EDDEECF693751809D4B5F30D0E8F6E811E4924E8CD9EE8B41061E0CE31D0B6A2`
+  (6,123,324 B). Payload `6CE6300E...`; ADT check: dram
+  `0x82000000+0x66F00000`, `cpus=2 -> 0x100+0x0`; boot inner-image
+  compare OK; ZIP marker `#A10PROBE116`.
+- **Built, not flashed.** Awaiting explicit confirmation. Flash the
+  kernel and keep the installed padded sweetgl dylib `2B801BC4...` in
+  the ramdisk. After testing restore the ramdisk region to `10ADA8F9...`.
