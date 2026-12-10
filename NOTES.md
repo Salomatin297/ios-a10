@@ -2756,3 +2756,31 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   (`4E5554C5...`). The installed padded sweetgl dylib `2B801BC4...` was
   left untouched. Device rebooted to iOS; runtime result not observed
   yet. After testing restore the ramdisk region to `10ADA8F9...`.
+
+## 2026-12-10: patch 0179 / probe117 - panel output flush + persistent BO maps
+
+- Source `work/patchgen-0179/final`, corrected `SweetFramebuffer.cpp` and
+  `SweetMali.cpp`; generated
+  `xnu/patches/0179-a10-panel-flush-bo-map.patch`, incremental after
+  0178; only those two iokit sources change.
+- `SweetFramebuffer`: at the end of `AppleCLCD::present`, after the fit
+  copy, `dsb sy`, then
+  `FlushPoC_DcacheRegion((vm_offset_t)fPixels, fHeight * fRowBytes)`.
+  `sweet_fb_bar` remains optional and does not gate the cache flush.
+- `SweetMali`: every BO gets a persistent `kernelMap`
+  (`md->map(kIOMapWriteCombineCache)`), not just non-
+  `IOBufferMemoryDescriptor`. `mali_flush_bos()` prefers
+  `kernelMap->getVirtualAddress()`, falls back to
+  `IOBufferMemoryDescriptor::getBytesNoCopy()`, and still does not
+  map/release per job. Failed map creation remains fatal.
+- Patch applies cleanly after 0178; applied source matches patchgen-0179
+  (apart from checkout line-ending conversion). No `ci/patchgen` or
+  `sweet_emmc.c`; no other patchgen differences included.
+- Tests: `tests/test_a10_patch0179.py` (5 contract tests); full suite
+  **51 pass**. `tests/test_a10_mali_structure_input.py` map-cache tests
+  still pass. Build helpers `work/build_probe117.py` and verifier
+  `work/verify_probe117_kernel.py`.
+- CI markers added for the panel flush and cached map. CI run pending;
+  probe117 not built/flashed. Reuse padded `2B801BC4...`; `cpus=2`,
+  `sweetfb_fit=1`, `sweetfb_stats=8`, 1125x2436, `sweet_mem4g=1`,
+  `sweetmali=1`, `CA_ENABLE_OGL=1`.

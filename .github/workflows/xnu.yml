@@ -290,6 +290,12 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion(sbase, (size_t)slen);' present '0178 surface flush before fit copy'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 's->elementWidth == 1 && s->elementHeight == 1' present '0178 tiled surfaces rejected'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'flush surface bo id %u' present '0178 surface BO diagnostic'
+          # 0179: cache-line maintenance for every copy, using one
+          # persistent map per BO.  The panel write must not stay in
+          # write-combined/stale lines before the display scans it.
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);' present '0179 panel flush after fit copy'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(kIOMapWriteCombineCache);' present '0179 cached map for every BO'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (bo->kernelMap != NULL) {' present '0179 flush prefers kernel map'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1

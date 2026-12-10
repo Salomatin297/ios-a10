@@ -1,0 +1,74 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 04d4f8e..45788e5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -921,6 +921,10 @@
+ 			}
+ 		}
+ 	}
++	if (fPixels != 0) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++		FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);
++	}
+ }
+ 
+ bool
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 0a87b85..af3c45f 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -1189,16 +1189,15 @@
+ 		}
+ 
+ 		vm_offset_t va = 0;
+-		IOBufferMemoryDescriptor *buffer =
+-		    OSDynamicCast(IOBufferMemoryDescriptor, bo->md);
+-		if (buffer != NULL) {
+-			void *p = buffer->getBytesNoCopy();
+-			if (p != NULL) {
+-				va = (vm_offset_t)p;
+-			}
+-		} else if (bo->kernelMap != NULL) {
++		if (bo->kernelMap != NULL) {
+ 			/* Cached at BO creation: never map/release per submitted job. */
+ 			va = (vm_offset_t)bo->kernelMap->getVirtualAddress();
++		} else {
++			IOBufferMemoryDescriptor *buffer =
++			    OSDynamicCast(IOBufferMemoryDescriptor, bo->md);
++			if (buffer != NULL && buffer->getBytesNoCopy() != NULL) {
++				va = (vm_offset_t)buffer->getBytesNoCopy();
++			}
+ 		}
+ 
+ 		if (bo->surface != NULL) {
+@@ -1315,20 +1314,17 @@
+ 	}
+ 	IOLockUnlock(g_lock);
+ 	if (ok) {
+-		/* IOBufferMemoryDescriptor already exposes a kernel VA; imported
+-		 * descriptors need one for dc civac, so keep the WC map for life. */
+-		if (OSDynamicCast(IOBufferMemoryDescriptor, md) == NULL) {
+-			bo->kernelMap = md->map(kIOMapWriteCombineCache);
+-			if (bo->kernelMap == NULL) {
+-				static unsigned logged;
+-				if (logged++ < 10) {
+-					IOLog("SWEET MALI: no kernel map for "
+-					    "%llu bytes\n", bo->size);
+-				}
+-				ok = false;
++		bo->kernelMap = md->map(kIOMapWriteCombineCache);
++		if (bo->kernelMap == NULL) {
++			static unsigned logged;
++			if (logged++ < 10) {
++				IOLog("SWEET MALI: no kernel map for "
++				    "%llu bytes\n", bo->size);
+ 			}
+-		}
+-	}
++			ok = false;
++		}
++	}
++
+ 	if (ok && task != NULL) {
+ 		bo->userMap = md->createMappingInTask(task, 0,
+ 		    kIOMapAnywhere | cache);
