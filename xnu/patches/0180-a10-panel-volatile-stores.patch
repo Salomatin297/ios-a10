@@ -1,0 +1,36 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 45788e5..288d96f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -797,7 +797,7 @@
+ 				    ((int64_t)sw << 16)) / pw;
+ 				for (int32_t y = y0; y < y1; y++) {
+ 					int32_t v = sy + (int32_t)((int64_t)(y - pdy) * sh / ph);
+-					uint32_t *dst = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++					volatile uint32_t *dst = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+ 					const uint32_t *row = (const uint32_t *)(src + s->offset +
+ 					    (uint64_t)v * s->bytesPerRow);
+ 					int64_t acc = xacc;
+@@ -806,6 +806,7 @@
+ 						acc += xstep;
+ 					}
+ 				}
++
+ 				if (sweet_fb_fit_logged < 8) {
+ 					sweet_fb_fit_logged++;
+ 					IOLog("SWEET FB: fit copy %dx%d at %d,%d %dx%d px %08x -> %08x\n",
+@@ -871,9 +872,11 @@
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
++				volatile uint32_t *dst = (volatile uint32_t *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
++				const uint32_t *row = (const uint32_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++				for (int32_t x = 0; x < w; x++) {
++					dst[x] = row[x];
++				}
+ 			}
+ 		}
+ 		s->release();

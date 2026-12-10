@@ -2815,3 +2815,18 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   No ramdisk (so padded `2B801BC4...` untouched), `D:`, GPT, recovery,
   bootloader, modem, persist, backups or other partition was written.
   After testing restore ramdisk region `10ADA8F9...`.
+
+
+## 2026-12-10: patch 0180 / probe118 - scalar volatile panel stores
+
+- Source `work/patchgen-0180/final`, updated `SweetFramebuffer.cpp`;
+  generated `xnu/patches/0180-a10-panel-volatile-stores.patch`,
+  incremental after 0179; only `SweetFramebuffer.cpp` changes.
+- Scaled `sweetfb_fit` output uses `volatile uint32_t *dst`;
+  `dst[x] = row[sx + (int32_t)(acc >> 16)]`. Non-fit per-row `memcpy`
+  into `fPixels` is replaced by scalar `dst[x] = row[x]`, also through
+  `volatile uint32_t *dst`. Goal: disable 128-bit NEON vectorization for
+  write-combined panel stores.
+- Full suite **55 pass**. CI markers added. probe118 builder
+  `work/build_probe118.py`; verifier `work/verify_probe118_kernel.py`.
+- **Probe118 not built / not flashed.** No new partition writes.

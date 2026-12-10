@@ -298,6 +298,12 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (bo->kernelMap != NULL) {' present '0179 flush prefers kernel map'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'buffer->getBytesNoCopy() != NULL' present '0179 buffer fallback is guarded'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (OSDynamicCast(IOBufferMemoryDescriptor, md) == NULL) {' absent '0179 no old buffer-type map gate'
+          # 0180: scalar volatile stores to write-combined panel memory;
+          # do not let clang widen them to 128-bit vector stores.
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'volatile uint32_t \*dst' present '0180 volatile panel destinations'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'dst\[x\] = row\[x\];' present '0180 scalar pixel copy'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'memcpy((void \*)(fPixels' absent '0180 no memcpy into panel'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'uint32_t \*dst = (uint32_t \*)(fPixels' absent '0180 no non-volatile panel dst'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
