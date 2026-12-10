@@ -1,0 +1,397 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b070a83..330f2a7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -38,6 +38,8 @@
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void a10_backlight_set(int on); /* bsd/dev/a10_battery.c (LM3632) */
++/* SweetMali.cpp: all queued GPU jobs done, completion flushes included. */
++extern "C" void sweet_mali_wait_idle(void);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -569,6 +571,16 @@ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
++	/*
++	 * The compositor hands us a surface id while its GPU jobs may still be
++	 * running.  present() copies from that surface on the vsync timer, so
++	 * without this wait it can read a half-drawn frame (doubled clock,
++	 * torn layers).  The Mali worker flushes each job's BO cache lines
++	 * after completion, so an idle queue also makes the CPU copy coherent.
++	 * No framebuffer or Mali lock is held here.
++	 */
++	sweet_mali_wait_idle();
++
+ 	if (sweet_fb_frames_logged < 8) {
+ 		sweet_fb_frames_logged++;
+ 		IOLog("SWEET FB: frame %u mask 0x%x ids %u %u %u %u\n",
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 7f7727d..accd9d6 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -217,6 +217,11 @@ dc_civac(const void *p, size_t len)
+ 
+ class SweetMaliBO;
+ 
++/* One job's BO handle array travels through structureInput, not scalars: an
++ * io_scalar_inband64_t holds only 16 entries, which capped jobs at 13 BOs.
++ * 256 * 8 = 2048 bytes still fit the in-band structure input path. */
++#define SWEET_MALI_MAX_BOS 256u
++
+ /* Clean + invalidate CPU caches for the rendered BOs in one submitted job. */
+ static void mali_flush_bos(SweetMaliBO **bos, uint32_t nbo);
+ static void mali_release_bos(SweetMaliBO **bos, uint32_t nbo);
+@@ -1065,6 +1070,21 @@ mali_queue_idle(void)
+ 	mali_queue_wait(mali_queue_last(), false);
+ }
+ 
++/*
++ * Before AppleCLCD::present() copies a surface into the panel it must know
++ * that no queued job can still write that surface.  The worker runs jobs in
++ * order and calls mali_flush_bos() immediately after completion, so an idle
++ * queue also means the CPU-visible lines are clean and invalidated.
++ */
++extern "C" void sweet_mali_wait_idle(void);
++extern "C" void
++sweet_mali_wait_idle(void)
++{
++	if (g_ready && g_q_on) {
++		mali_queue_idle();
++	}
++}
++
+ extern "C" uint64_t sweet_mali_seq(void);
+ extern "C" void sweet_mali_wait_seq(uint64_t seq);
+ extern "C" uint64_t
+@@ -1109,12 +1129,14 @@ public:
+ 	SweetMaliVM        *vm;
+ 	IOMemoryDescriptor *md;
+ 	IOMemoryMap        *userMap;
++	IOMemoryMap        *kernelMap;   /* cached WC map for cache maintenance */
+ 	SweetSurface       *surface;
+ 	uint64_t            gpuVA, size, vaSize;
+ 	bool                owned;
+ 	bool init() APPLE_KEXT_OVERRIDE
+ 	{
+-		vm = NULL; md = NULL; userMap = NULL; surface = NULL;
++		vm = NULL; md = NULL; userMap = NULL; kernelMap = NULL;
++		surface = NULL;
+ 		gpuVA = size = vaSize = 0; owned = false;
+ 		return OSObject::init();
+ 	}
+@@ -1139,6 +1161,7 @@ SweetMaliBO::free()
+ 		OSAddAtomic64(-(SInt64)size, &g_bo_bytes);
+ 		OSDecrementAtomic(&g_bo_count);
+ 	}
++	OSSafeReleaseNULL(kernelMap);
+ 	OSSafeReleaseNULL(userMap);
+ 	OSSafeReleaseNULL(md);
+ 	OSSafeReleaseNULL(surface);
+@@ -1159,7 +1182,6 @@ mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
+ 		}
+ 
+ 		vm_offset_t va = 0;
+-		IOMemoryMap *map = NULL;
+ 		IOBufferMemoryDescriptor *buffer =
+ 		    OSDynamicCast(IOBufferMemoryDescriptor, bo->md);
+ 		if (buffer != NULL) {
+@@ -1167,20 +1189,15 @@ mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
+ 			if (p != NULL) {
+ 				va = (vm_offset_t)p;
+ 			}
+-		} else {
+-			map = bo->md->map(kIOMapWriteCombineCache);
+-			if (map != NULL) {
+-				va = (vm_offset_t)map->getVirtualAddress();
+-			}
++		} else if (bo->kernelMap != NULL) {
++			/* Cached at BO creation: never map/release per submitted job. */
++			va = (vm_offset_t)bo->kernelMap->getVirtualAddress();
+ 		}
+ 
+ 		if (va != 0) {
+ 			/* Kernel CPU VA, not bo->gpuVA; FlushPoC_DcacheRegion uses dc civac. */
+ 			FlushPoC_DcacheRegion(va, (size_t)bo->size);
+ 		}
+-		if (map != NULL) {
+-			map->release();
+-		}
+ 	}
+ }
+ 
+@@ -1199,12 +1216,12 @@ mali_release_bos(SweetMaliBO **bos, uint32_t nbo)
+ }
+ 
+ static SweetMaliBO **
+-mali_bos_retain(OSArray *fBOs, const uint64_t *scalar_handles, uint32_t nbo)
++mali_bos_retain(OSArray *fBOs, const void *handles, uint32_t nbo)
+ {
+ 	if (nbo == 0) {
+ 		return NULL;
+ 	}
+-	if (fBOs == NULL || scalar_handles == NULL) {
++	if (fBOs == NULL || handles == NULL) {
+ 		return NULL;
+ 	}
+ 	SweetMaliBO **bos = (SweetMaliBO **)
+@@ -1216,7 +1233,10 @@ mali_bos_retain(OSArray *fBOs, const uint64_t *scalar_handles, uint32_t nbo)
+ 
+ 	unsigned fBO_count = fBOs->getCount();
+ 	for (uint32_t i = 0; i < nbo; i++) {
+-		uint64_t raw_handle = scalar_handles[i];
++		uint64_t raw_handle;
++		/* structureInput need not be 8-byte aligned: copy before use. */
++		memcpy(&raw_handle, (const uint8_t *)handles +
++		    (size_t)i * sizeof(raw_handle), sizeof(raw_handle));
+ 		if (raw_handle == 0 || raw_handle > fBO_count) {
+ 			continue;               /* invalid handle: no cache op, no retain */
+ 		}
+@@ -1273,6 +1293,21 @@ bo_make(SweetMaliVM *vm, IOMemoryDescriptor *md, uint64_t size, task_t task,
+ 		}
+ 	}
+ 	IOLockUnlock(g_lock);
++	if (ok) {
++		/* IOBufferMemoryDescriptor already exposes a kernel VA; imported
++		 * descriptors need one for dc civac, so keep the WC map for life. */
++		if (OSDynamicCast(IOBufferMemoryDescriptor, md) == NULL) {
++			bo->kernelMap = md->map(kIOMapWriteCombineCache);
++			if (bo->kernelMap == NULL) {
++				static unsigned logged;
++				if (logged++ < 10) {
++					IOLog("SWEET MALI: no kernel map for "
++					    "%llu bytes\n", bo->size);
++				}
++				ok = false;
++			}
++		}
++	}
+ 	if (ok && task != NULL) {
+ 		bo->userMap = md->createMappingInTask(task, 0,
+ 		    kIOMapAnywhere | cache);
+@@ -1475,6 +1510,46 @@ SweetMaliUserClient::boReply(SweetMaliBO *bo, IOExternalMethodArguments *args)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * BO handles arrive as a uint64_t array in structureInput; only jc,
++ * requirements and bo_handle_count stay scalar.  IOConnectCallMethod puts a
++ * 2 KB structure in-band; the descriptor path covers larger oddities.
++ * *copy_out owns a kernel copy when the data came through a descriptor.
++ */
++static const void *
++mali_submit_handles(IOExternalMethodArguments *args, uint32_t nbo,
++    void **copy_out)
++{
++	size_t need = (size_t)nbo * sizeof(uint64_t);
++
++	*copy_out = NULL;
++	if (nbo == 0) {
++		return NULL;
++	}
++	if (nbo > SWEET_MALI_MAX_BOS) {
++		return NULL;
++	}
++	if (args->structureInput != NULL) {
++		if (args->structureInputSize < need) {
++			return NULL;
++		}
++		return args->structureInput;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		if (args->structureInputDescriptor->getLength() < need) {
++			return NULL;
++		}
++		void *copy = IOMallocData(need);
++		if (copy == NULL) {
++			return NULL;
++		}
++		args->structureInputDescriptor->readBytes(0, copy, need);
++		*copy_out = copy;
++		return copy;
++	}
++	return NULL;
++}
++
+ IOReturn
+ SweetMaliUserClient::externalMethod(uint32_t selector,
+     IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
+@@ -1526,14 +1601,25 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+ 		if (nin < 3 || args->scalarOutputCount < 2) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		if (in[2] > (uint64_t)(nin - 3)) {
++		if (in[2] > SWEET_MALI_MAX_BOS) {
+ 			return kIOReturnBadArgument;
+ 		}
+ 		uint32_t bo_handle_count = (uint32_t)in[2];
++		void *hcopy = NULL;
++		const void *handles = mali_submit_handles(args, bo_handle_count,
++		    &hcopy);
++		if (bo_handle_count != 0 && handles == NULL) {
++			return kIOReturnBadArgument;
++		}
+ 		uint32_t status = 0;
+ 		uint64_t us = 0;
+ 		mali_queue_idle();
+-		SweetMaliBO **bos = mali_bos_retain(fBOs, in + 3, bo_handle_count);
++		SweetMaliBO **bos = mali_bos_retain(fBOs, handles,
++		    bo_handle_count);
++		if (hcopy != NULL) {
++			IOFreeData(hcopy,
++			    (size_t)bo_handle_count * sizeof(uint64_t));
++		}
+ 		if (bo_handle_count != 0 && bos == NULL) {
+ 			return kIOReturnNoMemory;
+ 		}
+@@ -1550,11 +1636,22 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+ 		if (nin < 3 || args->scalarOutputCount < 1) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		if (in[2] > (uint64_t)(nin - 3)) {
++		if (in[2] > SWEET_MALI_MAX_BOS) {
+ 			return kIOReturnBadArgument;
+ 		}
+ 		uint32_t bo_handle_count = (uint32_t)in[2];
+-		SweetMaliBO **bos = mali_bos_retain(fBOs, in + 3, bo_handle_count);
++		void *hcopy = NULL;
++		const void *handles = mali_submit_handles(args, bo_handle_count,
++		    &hcopy);
++		if (bo_handle_count != 0 && handles == NULL) {
++			return kIOReturnBadArgument;
++		}
++		SweetMaliBO **bos = mali_bos_retain(fBOs, handles,
++		    bo_handle_count);
++		if (hcopy != NULL) {
++			IOFreeData(hcopy,
++			    (size_t)bo_handle_count * sizeof(uint64_t));
++		}
+ 		if (bo_handle_count != 0 && bos == NULL) {
+ 			return kIOReturnNoMemory;
+ 		}
+@@ -1742,6 +1839,10 @@ extern "C" void
+ sweet_mali_publish(IOService *)
+ {
+ }
++extern "C" void
++sweet_mali_wait_idle(void)
++{
++}
+ extern "C" uint64_t sweet_mali_seq(void);
+ extern "C" void sweet_mali_wait_seq(uint64_t seq);
+ extern "C" uint64_t
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 21e4e35..9318dea 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -10,6 +10,7 @@
+ #if defined(SWEET)
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
++#include <arm/caches_internal.h>
+ 
+ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0xEC000000;
+ #define EARLY_FB early_fb
+@@ -31,6 +32,30 @@ static unsigned int early_started, early_disabled, early_panicking;
+ static char sweet_panic_line[256];
+ static unsigned int sweet_panic_line_len;
+ 
++/*
++ * The bootstrap alias is Normal Non-Cacheable (write-combining): dsb drains
++ * the buffers, and an explicit clean+invalidate of the drawn rows keeps the
++ * early logo/progress/marker rectangle coherent if the alias is ever mapped
++ * cached.  The user-visible stripes are gone only when this runs after the
++ * last store, not merely before the next read.
++ */
++static void
++sweet_early_flush_px(unsigned int y, unsigned int pixels)
++{
++	uintptr_t start = (uintptr_t)EARLY_FB +
++	    (size_t)y * EARLY_STRIDE * sizeof(uint32_t);
++
++	__asm__ volatile("dsb sy" ::: "memory");
++	FlushPoC_DcacheRegion((vm_offset_t)start,
++	    (size_t)pixels * EARLY_STRIDE * sizeof(uint32_t));
++}
++
++static void
++sweet_early_flush(unsigned int row, unsigned int rows)
++{
++	sweet_early_flush_px(row * EARLY_CELL_H, rows * EARLY_CELL_H);
++}
++
+ static void
+ sweet_early_clear_row(void)
+ {
+@@ -118,7 +143,6 @@ sweet_early_mark(unsigned int stage, const char *label)
+ 			EARLY_FB[y * EARLY_STRIDE + x] = color;
+ 		}
+ 	}
+-	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_string("SWEET EARLY ");
+ 	if (stage >= 10) {
+ 		sweet_early_putc((char)('0' + stage / 10));
+@@ -127,6 +151,9 @@ sweet_early_mark(unsigned int stage, const char *label)
+ 	sweet_early_string(": ");
+ 	sweet_early_string(label);
+ 	sweet_early_putc('\n');
++	/* Flush only after the marker and its text have been drawn. */
++	sweet_early_flush(0, EARLY_ROWS);
++	sweet_early_flush_px(EARLY_HEIGHT - 32, 32);
+ }
+ 
+ /*
+@@ -162,7 +189,7 @@ sweet_early_status(const char *label)
+ 		unsigned char c = (unsigned char)*p;
+ 		sweet_early_putc((c >= 0x20 && c < 0x7f) ? (char)c : '?');
+ 	}
+-	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_early_flush(EARLY_ROWS - 2, 2);
+ 
+ 	early_row = saved_row;
+ 	early_col = saved_col;
+@@ -219,6 +246,7 @@ sweet_early_panic(const char *fmt, va_list *args)
+ 		sweet_early_putc((c >= 0x20 && c < 0x7f) ? (char)c : '?');
+ 	}
+ 	sweet_early_putc('\n');
++	sweet_early_flush(0, EARLY_ROWS - 1);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 384118e..e2e05ac 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -100,6 +100,10 @@
+ #include <vm/vm_kern.h>
+ #include <machine/machine_cpu.h>
+ 
++#if defined(SWEET)
++#include <arm/caches_internal.h>        /* FlushPoC_DcacheRegion */
++#endif
++
+ #include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ 
+@@ -1937,6 +1941,19 @@ vc_blit_rect(int x, int y, int bx,
+ 		vc_blit_rect_30( x, y, bx, width, height, sourceWidth, sourceHeight, sourceRow, backRow, dataPtr, (unsigned int *) backBuffer, flags );
+ 		break;
+ 	}
++#if defined(SWEET)
++	/*
++	 * Boot-logo/progress rectangles are drawn before AppleCLCD::start();
++	 * flush the touched rows after the last store so scanout never sees a
++	 * partially visible image.  A cached alias would otherwise keep a
++	 * striped copy of the previous rectangle.
++	 */
++	if (vinfo.v_baseaddr != 0 && vinfo.v_rowbytes != 0) {
++		FlushPoC_DcacheRegion((vm_offset_t)(vinfo.v_baseaddr +
++		    (uint64_t)y * vinfo.v_rowbytes),
++		    (size_t)height * vinfo.v_rowbytes);
++	}
++#endif
+ }
+ 
+ static void

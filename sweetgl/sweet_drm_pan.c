@@ -53,6 +53,14 @@
 #define SEL_SUBMIT_ASYNC 17
 #define SEL_WAIT_SEQ    18
 
+/*
+ * io_scalar_inband64_t holds 16 entries, so the old [jc, requirements,
+ * count, handles...] scalar stream rejected every job with 14 or more BOs
+ * (0xfffffecd).  Handles now travel as a uint64_t structureInput array;
+ * only jc, requirements and the count remain scalars.
+ */
+#define SWEETGL_MAX_BOS 256u
+
 struct sbo {
 	uint64_t gpu, map, size;
 	uint64_t seq;                   /* last queued job that used it */
@@ -361,23 +369,27 @@ static int
 submit_async(struct drm_panfrost_submit *s)
 {
 	uint32_t bo_handle_count = s->bo_handle_count;
-	uint32_t nin = 3 + bo_handle_count;
-	uint64_t *in = (uint64_t *)malloc((size_t)nin * sizeof(*in));
+	uint64_t in[3];
+	uint64_t handles[SWEETGL_MAX_BOS];
 	uint64_t out[2] = {0, 0};
 	uint32_t n = 2;
-	if (in == NULL) {
-		return -ENOMEM;
+
+	if (bo_handle_count > SWEETGL_MAX_BOS) {
+		sweet_drm_log("sweetgl: submit %u bos exceeds limit %u",
+		    bo_handle_count, SWEETGL_MAX_BOS);
+		return -EINVAL;
 	}
 	const uint32_t *h = (const uint32_t *)(uintptr_t)s->bo_handles;
+	for (uint32_t i = 0; i < bo_handle_count; i++) {
+		handles[i] = h != NULL ? h[i] : 0;
+	}
 	in[0] = s->jc;
 	in[1] = s->requirements;
 	in[2] = bo_handle_count;
-	for (uint32_t i = 0; i < bo_handle_count; i++) {
-		in[3 + i] = h != NULL ? h[i] : 0;
-	}
 	uint64_t c0 = now_ns();
-	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, nin, out, &n);
-	free(in);
+	kern_return_t kr = IOConnectCallMethod(conn, SEL_SUBMIT_ASYNC, in, 3,
+	    bo_handle_count != 0 ? handles : NULL,
+	    (size_t)bo_handle_count * sizeof(handles[0]), out, &n, NULL, NULL);
 	uint64_t seq = out[0];
 	uint64_t c1 = now_ns();
 	pthread_mutex_lock(&lock);
@@ -424,6 +436,11 @@ submit_async(struct drm_panfrost_submit *s)
 static int
 submit(struct drm_panfrost_submit *s)
 {
+	if (s->bo_handle_count > SWEETGL_MAX_BOS) {
+		sweet_drm_log("sweetgl: submit %u bos exceeds limit %u",
+		    s->bo_handle_count, SWEETGL_MAX_BOS);
+		return -EINVAL;
+	}
 	if (async != 0) {
 		static int checked;
 		if (!checked) {
@@ -438,23 +455,21 @@ submit(struct drm_panfrost_submit *s)
 		}
 	}
 	uint32_t bo_handle_count = s->bo_handle_count;
-	uint32_t nin = 3 + bo_handle_count;
-	uint64_t *in = (uint64_t *)malloc((size_t)nin * sizeof(*in));
+	uint64_t in[3];
+	uint64_t handles[SWEETGL_MAX_BOS];
 	uint64_t out[2] = {0};
 	uint32_t n = 2;
-	if (in == NULL) {
-		return -ENOMEM;
-	}
 	const uint32_t *h = (const uint32_t *)(uintptr_t)s->bo_handles;
+	for (uint32_t i = 0; i < bo_handle_count; i++) {
+		handles[i] = h != NULL ? h[i] : 0;
+	}
 	in[0] = s->jc;
 	in[1] = s->requirements;
 	in[2] = bo_handle_count;
-	for (uint32_t i = 0; i < bo_handle_count; i++) {
-		in[3 + i] = h != NULL ? h[i] : 0;
-	}
 	uint64_t c0 = now_ns();
-	kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_SUBMIT, in, nin, out, &n);
-	free(in);
+	kern_return_t kr = IOConnectCallMethod(conn, SEL_SUBMIT, in, 3,
+	    bo_handle_count != 0 ? handles : NULL,
+	    (size_t)bo_handle_count * sizeof(handles[0]), out, &n, NULL, NULL);
 	uint64_t c1 = now_ns();
 	pthread_mutex_lock(&lock);
 	uint32_t nr = ++submits, nf = failed_submits += kr != KERN_SUCCESS;

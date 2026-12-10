@@ -2,6 +2,45 @@
 
 ## >>> A10 PORT (Samsung Galaxy A10, SM-A105F) - active work 2026-11-13 <<<
 
+### >>> UPDATE 2026-12-09: probe111 first visible output; 1125x2436 canvas <<<
+
+The black screen was the ADT canvas, not the shader: probe100-embedded.adt
+(used since probe102) carries `display-scale` 2 and a 720x1560 `disp0`
+canvas while the kernel presents 1125x2436.  probe111 uses
+`work/a10-fullram-1125.adt`, patched in place (only display-scale=3,
+canvas-width=1125, canvas-height=2436; CPU order/RAM untouched) and verified
+with `tools/check_adt.py`.
+
+sweetgl fix on `diag/sweetgl-missing` efb4cf3 (CI 48341204618 green):
+fn 0x3d's template does not declare s0, so the fallback is now
+`texture2D(texture0, texcoordN.xy)`; shader sources are dumped in 160-byte
+pieces (`sweet_drm_log` keeps 240 bytes incl. the kernel prefix) and the
+compile log is 200 bytes.
+
+probe111 boot A32E3F... (kernel-0173, cpus=2, SWEETGL_TRACE=1), padded
+sweetgl 29BCFF... written to the ramdisk extent (verified readback), flashed
+with the user's explicit confirmation.
+
+Boot result: surfaces are now `1125x2436 bpr 4608 keys 11`;
+`texture function 0x3d = texture2D(texture0, texcoordN.xy): installed`;
+`program 9 = shaders 1 8`; full-screen draws `vp 0,0 1125x2436`;
+`SWEET FB: stats ... nz 56028/56028 sum 15941476 max d0bfcf77`; fit copy
+runs (`fit copy 1125x2436 at 0,0 720x1560`).  The panel shows a color image
+instead of black.
+
+Open: the image is not a recognizable UI yet - large flat color blocks and
+dense vertical stripes in the user's photo.  Either the presented surface is
+corrupted (GL IOSurface import row length/format) or the stripes are camera
+moiré.  The compositor also idles after ~17 swaps (`SWEET FB: 10269 ms:
+0 swaps`).  PosterBoard `sig 5 code 0x600000001` crashes identically in
+probe102/110, so it is not a probe111 regression.
+
+State: boot = probe111 A32E3F...; userdata ramdisk first 64 MiB restored to
+verified 10AD... (readback + byte compare).  Next: dump a coarse luminance
+map of the presented surface from the kernel to separate surface corruption
+from panel/camera artifacts; then fix the import path and the idle
+compositor.
+
 ### >>> UPDATE 2026-12-08: Power+VolumeDown reset root cause; 0172 GPU stage 1 <<<
 
 The Power+VolumeDown hardware reset was the pre-0117 kernel, not the PMIC.
@@ -2436,3 +2475,133 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   reboot, but the screen result is known.  Next is renderer selection and
   blank source production in backboardd/CoreAnimation, not display output.
   Returning to probe102 requires separate explicit confirmation.
+
+
+## 2026-12-09: probe113 verified offline - SweetMali CPU cache coherency
+
+- **Root cause candidate (not hardware-verified):** SweetMali runs Mali
+  `COHERENCY_NONE`. `JS_CONFIG_VAL` already sets GPU `START_FLUSH_CLEAN_INV` +
+  `END_FLUSH_CLEAN_INV`, but no CPU cache maintenance existed on
+  submit or completion. Reference `xnu_kernel_mediatek_common` MappleGPU uses
+  `kMappleCacheFlush` (`dc civac`) before GPU reads and invalidates outputs
+  after GPU writes; its docs require cache maintenance around every chain.
+- Patch `xnu/patches/0175-a10-mali-cpu-cache-coherency.patch`: extern
+  `FlushPoC_Dcache()`; call it (clean + invalidate all D-cache) before trigger
+  and after successful completion in `gpu_run`. Applies after `0174`, which
+  stays on temporary branch but is not enabled in probe113. No sweetgl change;
+  `PAN_MESA_DEBUG=nofp16`. Patch `git apply --check` passed.
+- `PAN_DBG_LINEAR` test built (`48364078327`, variant `A2F97A...`); no
+  hardware result. `A2F97A...` was written + read back in place of `29BCFF...`;
+  verified `10AD...` restore not done because TWRP/ADB unavailable. User:
+  nothing changed; no more diagnostic reboots; requested verified final output.
+- Kernel CI `48372256970`; sweetgl CI `48372282719`; branch
+  `diag/surface-dump-probe112`. Kernel sha256 `9f33f8a5...`; reproducible
+  original padded sweetgl sha256 `29BCFF...`. CI checks: `Build`, ARMv8.1 LSE
+  scan, `Verify A10 port patches applied`, `Check the library`, artifact upload.
+- probe112 hardware diagnostic (log `dist/logs/probe112/a10-sweetlog.txt`):
+  source surface itself is scrambled; `SWEET FB` stats identical across frames
+  and probes; `SFD` 64x96 + raw32 maps show no recognizable UI; frames 2-4
+  identical; vertical + horizontal stripes; not panel/fit-copy. Device not
+  restored; userdata region currently `A2F97A...`, not verified `10AD...`.
+  Device is not in TWRP; no reboot performed by this work.
+- probe113 `dist/boot-a10-probe113.img`, size 16,889,856, sha256
+  `34231FB96AF464C15256D40E7D154DB69BC96CD9658E0FAD628ADDDB1709DC9D`;
+  `dist/a10_probe113.zip`, size 6,119,947, sha256
+  `4F6FA75F989E031E512D892A20A355CA6DFC3DF12E558D976DC61AC82689958B`.
+- Original padded sweetgl `work/sweetgl-orig-0175-artifact/sweetgl.dylib`,
+  67,108,864 bytes, sha256 `29BCFF1A03F97799D16EE026F716D92AFCDCCA1033CBE4CEE213453CEFDAD371`.
+- Offline checks passed: `check_adt`, `check_payload`, `check_bootimg`,
+  `check_zip`, inner `a10/images/boot.img` byte-identical, SHA256, sizes,
+  full-RAM `0x82000000 + 0x66F00000`, `cpus=2` `0x100,0x0`, 1125x2436@3,
+  `sweetmali=1`, `CA_ENABLE_OGL=1`, `sweetfb_noconsole=1`, `sweetfb_fit=1`,
+  `LastSystemVersion=20H392`; nothing flashed/merged. Runtime rendering not
+  confirmed; touch/GPU stable 2+4 core/full-RAM/power menu remain unproven.
+
+
+## 2026-12-10: probe114 built offline - real 0175/0176 applied, per-BO dc civac
+
+- **Critical CI finding:** xnu runs `48392758930` (head `59ea123`) and
+  `48372256970` (head `e03cac6`) **silently skipped both patches**:
+  `Skipping patch ... 0175 ... patch failed:
+  iokit/Kernel/arm/SweetMali.cpp:642` and `0176 ... :52`. Their context
+  predated 0172 (`!(mmu & 1)` vs `!mmu`, `gpu_run` without `SweetMaliVM`).
+  The probe113 kernel `9F33F8...` therefore contains neither cache change.
+- Regenerated 0175/0176 against the real post-0174 series base
+  (`work/patchgen-0175-0176`): base 44,709 B, intermediate 44,831 B, final
+  48,290 B. Sequential `git apply --check` + apply of both patches on the
+  actual base produces the final source byte-identically (48,290 B, file
+  SHA256 `4879B32C...`). Final state has no `FlushPoC_Dcache()` call;
+  `mali_flush_bos()` calls `FlushPoC_DcacheRegion(va, size)` and `gpu_run`
+  flushes before `JS_COMMAND_NEXT` and after successful completion.
+- sweetgl fix `e6b86ab` (duplicate `const uint32_t *h` in `submit_async`);
+  sweetgl CI `48408316773` green; padded `work/sweetgl-e6b86ab/sweetgl.dylib`,
+  67,108,864, SHA256 `19EB96E0...`, supersedes probe113's `29BCFF...`.
+- `b95ecda` regenerated patches + 12 offline tests (current `fVM` ABI, all
+  pass) + `xnu.yml` markers (`mali_bos_retain` present,
+  `FlushPoC_DcacheRegion(va, (size_t)bo->size)` present, `FlushPoC_Dcache();`
+  absent); pushed to `diag/surface-dump-probe112`.
+- xnu CI `48410461323` green; log shows both patches **applied** (no
+  "Skipping patch"). Kernel `work/ci48410461323/kernel.development.sweet`,
+  16,760,160 bytes, SHA256
+  `59488DD0C0EC280B5E601B49DF22C7961DC66A09F31C75294EEA8EB74DA65036`.
+- probe114 `dist/boot-a10-probe114.img`, 16,887,808, SHA256
+  `30348F539145085783093A56575A03F92C50525C16950E4F4CCC9692271042B6`;
+  `dist/a10_probe114.zip`, 6,120,470, SHA256
+  `1A89DEF09990C326E0507600356557F25F669F4091C6DCE82539E37D6E3F04BF`;
+  payload 16,757,776 SHA256 `D798D371...`; Image SHA256 `5077C507...`;
+  builder `work/build_probe114.py`, report `work/probe114-final-artifacts.json`.
+- Offline checks pass: `check_adt`, `check_payload`, `check_bootimg`,
+  `check_zip`, inner boot/Image byte compare, embedded ADT byte match,
+  602-byte cmdline match, ZIP boot byte match, LSE scan PASS.
+- Disassembly proof `work/verify_probe114_kernel.py`: `gpu_run` calls
+  `mali_flush_bos` exactly twice (`0xfffffff007a3d61c`, `0xfffffff007a3da0c`);
+  `mali_flush_bos` calls `FlushPoC_DcacheRegion` once and the coarse
+  `FlushPoC_Dcache` zero times; `gpu_run` never calls the coarse flush.
+- **Not hardware-verified.** Nothing flashed, no reboot, no restore. Device
+  unavailable; userdata is still `A2F97A...`; verified `10AD...` restore and
+  writing padded `19EB96E0...` into `arm64SURamDisk.dmg` first 64 MiB remain
+  pending explicit confirmation. probe113 never tested 0175/0176.
+
+
+## 2026-12-10: probe115 prepared - structureInput BOs + present synchronization
+
+- Patch `xnu/patches/0177-a10-mali-structure-input-present-sync.patch`
+  (13,112 B) is incremental after 0176 and touches four files:
+  - `iokit/Kernel/arm/SweetMali.cpp`: `SWEET_MALI_MAX_BOS 256u`; submit
+    selectors 13/17 keep only `[jc, requirements, bo_handle_count]` scalars
+    and read up to 256 `uint64_t` handles from `structureInput` (descriptor
+    fallback copies into `IOMallocData`); every unaligned entry is `memcpy`'d
+    before range checks; `SweetMaliBO` caches `kernelMap` so `mali_flush_bos()`
+    never maps/releases per job; `sweet_mali_wait_idle()` wraps
+    `mali_queue_idle()`.
+  - `iokit/Kernel/arm/SweetFramebuffer.cpp`: `AppleCLCD::present()` calls
+    `sweet_mali_wait_idle()` before the frame log and before reading a
+    surface for the fit copy; an idle queue also means the worker's
+    completion `dc civac` has made the lines CPU-coherent.
+  - `osfmk/arm64/sweet_early.c`: clean+invalidate the drawn marker/status/
+    panic rectangles after the last store (`sweet_early_flush_px`,
+    `sweet_early_flush`).
+  - `osfmk/console/video_console.c`: `vc_blit_rect()` flushes the touched
+    rows after the blit, covering the boot-logo/progress path.
+- `sweetgl/sweet_drm_pan.c`: both `SUBMIT` and `SUBMIT_ASYNC` now call
+  `IOConnectCallMethod(..., 3 scalars, handles, count * 8, ...)`; 256-entry
+  stack arrays, no `malloc`; >256 BOs rejected with `-EINVAL`. The old
+  `[jc, requirements, count, handles...]` scalar stream hit
+  `io_scalar_inband64_t`'s 16-entry limit at 14 BOs (`0xfffffecd`).
+- Offline tests: `tests/test_a10_mali_structure_input.py` covers ABI
+  round-trips for 32/64 handles, the 256 boundary, short/unaligned
+  structureInput, the descriptor fallback, the cached kernel map, present
+  wait ordering and early flushes. The 0176 submit tests were updated to the
+  new ABI. `python -m unittest discover -v -s tests` -> 34 tests, OK.
+- Sequential verification in `work/verify-0177/tree` from the real post-0174
+  base (buildtree `SweetMali.cpp`, 44,709 B): 0175 -> 0176 -> 0177 apply
+  cleanly; normalized content matches the 0177 final tree byte-for-byte
+  (SweetMali 51,332 B, SweetFramebuffer 34,673 B, sweet_early 7,566 B,
+  video_console 90,865 B).
+- `xnu.yml` markers: `SWEET_MALI_MAX_BOS 256u`, `mali_submit_handles`, cached
+  `kernelMap`, `sweet_mali_wait_idle`, the present call, early framebuffer
+  flush and progress blit flush.
+- Next: commit/push `diag/surface-dump-probe112`, dispatch xnu CI, confirm
+  0177 appears as applied (no `Skipping patch`), build probe115, then ask for
+  explicit confirmation before flashing `boot` and writing the ramdisk
+  region.

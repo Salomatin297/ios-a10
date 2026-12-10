@@ -96,35 +96,43 @@ class SourceContractTests(unittest.TestCase):
         async_end = cls.pan.index(cls.submit_async) + len(cls.submit_async)
         cls.submit = function_source(cls.pan[async_end:], "submit", SWEET_DRM_PAN)
 
-    def test_submit_async_forwards_handles_and_count(self):
+    def test_submit_async_forwards_handles_as_structure(self):
+        # 0177 moved the handle array out of the scalar stream: an
+        # io_scalar_inband64_t holds only 16 entries, so 14+ BO jobs failed
+        # with 0xfffffecd before reaching SweetMali.
         s = self.submit_async
         self.assertIn("uint32_t bo_handle_count = s->bo_handle_count;", s)
-        self.assertIn("uint32_t nin = 3 + bo_handle_count;", s)
+        self.assertIn("uint64_t in[3];", s)
+        self.assertIn("uint64_t handles[SWEETGL_MAX_BOS];", s)
         self.assertIn("in[2] = bo_handle_count;", s)
-        self.assertIn("in[3 + i] = h != NULL ? h[i] : 0;", s)
+        self.assertIn("handles[i] = h != NULL ? h[i] : 0;", s)
         self.assertIn("for (uint32_t i = 0; i < bo_handle_count; i++)", s)
-        self.assertIn("IOConnectCallScalarMethod(conn, SEL_SUBMIT_ASYNC, in, nin, out, &n);", s)
-        self.assertIn("free(in);", s)
+        self.assertIn("IOConnectCallMethod(conn, SEL_SUBMIT_ASYNC, in, 3,", s)
+        self.assertIn(
+            "(size_t)bo_handle_count * sizeof(handles[0]), out, &n, NULL, NULL);", s)
+        self.assertNotIn("malloc(", s)
 
-    def test_sync_submit_forwards_handles_and_count(self):
+    def test_sync_submit_forwards_handles_as_structure(self):
         s = self.submit
         self.assertIn("uint32_t bo_handle_count = s->bo_handle_count;", s)
-        self.assertIn("uint32_t nin = 3 + bo_handle_count;", s)
+        self.assertIn("uint64_t in[3];", s)
+        self.assertIn("uint64_t handles[SWEETGL_MAX_BOS];", s)
         self.assertIn("in[2] = bo_handle_count;", s)
-        self.assertIn("in[3 + i] = h != NULL ? h[i] : 0;", s)
+        self.assertIn("handles[i] = h != NULL ? h[i] : 0;", s)
         self.assertIn("for (uint32_t i = 0; i < bo_handle_count; i++)", s)
-        self.assertIn("IOConnectCallScalarMethod(conn, SEL_SUBMIT, in, nin, out, &n);", s)
-        self.assertIn("free(in);", s)
+        self.assertIn("IOConnectCallMethod(conn, SEL_SUBMIT, in, 3,", s)
+        self.assertIn(
+            "(size_t)bo_handle_count * sizeof(handles[0]), out, &n, NULL, NULL);", s)
+        self.assertNotIn("malloc(", s)
 
     def test_scalar_stream_layout_and_zero_count_shape(self):
-        # [jc, requirements, bo_handle_count, handle[0], handle[1], ...]
+        # [jc, requirements, bo_handle_count]; handles go through
+        # structureInput, and zero BOs passes a NULL structure of size 0.
         for s in (self.submit_async, self.submit):
             self.assertIn("in[0] = s->jc;", s)
             self.assertIn("in[1] = s->requirements;", s)
             self.assertIn("in[2] = bo_handle_count;", s)
-        # nin = 3 + 0 = 3; loop does not execute; no BOs are retained/released.
-        nin = 3 + 0
-        self.assertEqual(nin, 3)
+            self.assertIn("bo_handle_count != 0 ? handles : NULL,", s)
 
     def test_kernel_validates_before_getObject_and_dynamic_cast(self):
         s = self.xnu

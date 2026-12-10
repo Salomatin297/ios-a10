@@ -276,6 +276,13 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'mali_bos_retain' present '0176 per-BO cache maintenance'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'FlushPoC_DcacheRegion(va, (size_t)bo->size)' present '0176 per-BO dc civac'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'FlushPoC_Dcache();' absent '0176 coarse full flush removed'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'SWEET_MALI_MAX_BOS 256u' present '0177 structureInput BO array'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'mali_submit_handles' present '0177 structureInput parser'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(kIOMapWriteCombineCache)' present '0177 cached kernel map'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'sweet_mali_wait_idle' present '0177 queue wait wrapper'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_mali_wait_idle();' present '0177 present waits for GPU'
+          need dxb/xnu/osfmk/arm64/sweet_early.c 'sweet_early_flush_px' present '0177 early framebuffer flush'
+          need dxb/xnu/osfmk/console/video_console.c 'Boot-logo/progress rectangles' present '0177 progress blit flush'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
