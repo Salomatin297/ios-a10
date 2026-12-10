@@ -2829,4 +2829,33 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   write-combined panel stores.
 - Full suite **55 pass**. CI markers added. probe118 builder
   `work/build_probe118.py`; verifier `work/verify_probe118_kernel.py`.
-- **Probe118 not built / not flashed.** No new partition writes.
+- Patch applies on a clean 0179 tree; applied source matches
+  patchgen-0180 (apart from checkout line-ending conversion). Only
+  `SweetFramebuffer.cpp`; no `ci/patchgen`, `sweet_emmc.c`, `D:`, GPT,
+  recovery, bootloader, modem, persist or backups.
+- CI markers added. CI `48615124779`: **success**, `build in 11m33s`.
+  `Applying patch .../0180-a10-panel-volatile-stores.patch`; no
+  `Skipping patch` for 0180; `ok   0180 volatile panel destinations`,
+  `ok   0180 scalar pixel copy`, `ok   0180 no memcpy into panel`,
+  `ok   0180 no non-volatile panel dst`, `A10 port markers OK`; LSE scan
+  PASS. Earlier `48611978643` hit runner acquisition. Commit `9da0499`.
+- `work/verify_probe118_kernel.py`: **PASS probe118 kernel contains the
+  0180 changes**; `memcpy` calls in `AppleCLCD::present`: 0; panel
+  output cache flush inherited from 0179 intact. Source-level verification
+  confirms scaled + non-fit scalar `dst` stores. (Linked disasm vector
+  stores in `present`, if any, are stack temporaries; no panel `memcpy`.)
+- **Probe118 built, not flashed.** Kernel
+  `F8DAE679C2BE9427F5FA8B454789E2136F3386BA294383B6566EB0A17380DA04`
+  (16,760,752 B); `dist/boot-a10-probe118.img`
+  `268F3420D98B483B7AED068A46EB670A834C3CF70C8F014CFA52B318181DECEA`
+  (16,887,808 B); `dist/a10_probe118.zip`
+  `650C70FAC91FCC754DDFEEFF0155A204AC08C292034F93B26E28D77EDB158383`
+  (6,124,267 B); payload
+  `758D50DB7E0E0B0C4B05D9DA3A8198C420EA1B4662DF97BBC02059B9C911A47A`;
+  `Image` `FCC5F5EE22EBAAFAABAD185AADE72A1963E16E0C0BF63F505C9CCA8DCAF2213F`;
+  padded `2B801BC4...`. ADT `0x82000000+0x66F00000`; `cpus=2`;
+  `sweetfb_fit=1`; `sweetfb_stats=8`; 1125x2436; `sweet_mem4g=1`;
+  `sweetmali=1`; `CA_ENABLE_OGL=1`. Boot inner-image compare, payload,
+  ZIP, LSE scans and full host suite (55) pass. Source artifacts
+  `work/probe118-final-artifacts.json`. No partition writes. Flashing
+  probe118 needs explicit confirmation; after testing restore `10AD...`.
