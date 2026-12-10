@@ -2780,20 +2780,24 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   **51 pass**. `tests/test_a10_mali_structure_input.py` map-cache tests
   still pass. Build helpers `work/build_probe117.py` and verifier
   `work/verify_probe117_kernel.py`.
-- CI markers added for the panel flush and cached map. `48595829433`:
-  kernel + LSE passed; the only failed check was a source regex marker
-  with unescaped `*`; `work/verify_probe117_kernel.py` passes. Corrected
-  in `6385385`. `48591900509` was cancelled in favor of a sharpened
-  retry; `48592367929`, `48598162608` hit runner acquisition; retry
-  `48601533567`. Infrastructure failures carry no patch diagnostic.
+- CI markers added for the panel flush and cached map. CI
+  `48601533567`: **success**, `build in 7m47s`. `Applying patch
+  .../0179-a10-panel-flush-bo-map.patch`; no `Skipping patch` for 0179;
+  all `ok   0179` checks + `A10 port markers OK`; LSE scan PASS. Commit
+  `6385385` corrected the regex marker for literal `*`. History:
+  `48595829433` kernel + LSE passed but source regex marker failed;
+  `48592367929`, `48598162608` runner acquisition; `48591900509`
+  cancelled in favor of a sharpened retry. `48595829433` independently
+  passed `work/verify_probe117_kernel.py`.
 - **Probe117 built, not flashed.** Kernel
   `4418A4F1228F177FC228F25FE02B7650AC8658F7A6CB30DCB00C8659CA24ED06`
   (16,760,752 B); `dist/boot-a10-probe117.img`
   `D8B46889C8848905CF29D2B2C6CF88A580CD1CCECBD963F7C147DF7D38FBBE5E`
   (16,887,808 B); `dist/a10_probe117.zip`
-  `FF7DA5C8FA76A1E730B55CA9D42F3C7A5797C4F2EA574B89C65855AB335661C9`
+  `35C9244B0AF8EF2F7FB35A0C057C04EE0BCCF4B862FD900B33EADBE65514222C`
   (6,123,326 B); payload
   `6AD1795432084562C70667D3DF2D628B06ACB56F1D1551D4B4191D9EBBB05FF0`;
+  `Image` `ABD37600240DFD1019E876A3F34C48566256D4A5BBC5F8B6C510F903F82E720E`;
   padded `2B801BC4...`. ADT `0x82000000+0x66F00000`; `cpus=2`;
   `sweetfb_fit=1`; `sweetfb_stats=8`; 1125x2436; `sweet_mem4g=1`;
   `sweetmali=1`; `CA_ENABLE_OGL=1`. Boot inner-image compare, payload,
