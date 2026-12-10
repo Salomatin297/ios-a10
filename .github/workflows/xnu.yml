@@ -296,6 +296,8 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);' present '0179 panel flush after fit copy'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(kIOMapWriteCombineCache);' present '0179 cached map for every BO'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (bo->kernelMap != NULL) {' present '0179 flush prefers kernel map'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'buffer->getBytesNoCopy() != NULL' present '0179 buffer fallback is guarded'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (OSDynamicCast(IOBufferMemoryDescriptor, md) == NULL) {' absent '0179 no old buffer-type map gate'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
