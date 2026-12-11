@@ -2957,3 +2957,86 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   iOS; runtime not yet observed. No ramdisk, `D:`, GPT, recovery,
   bootloader, modem, persist, backups or other partition was written.
   Ramdisk still carries `3F44A1A5...`; restore `10AD...` after testing.
+
+## 2026-12-11: probe119 result, Panfrost descriptor diagnostics / probe120
+
+### Probe119 runtime result: corruption unchanged by forced linear imports
+
+- Probe119 log `dist/logs/probe119/a10-sweetlog.txt/a10-sweetlog.txt`
+  shows the same SweetSurface output as probe118: 4-pixel groups and a
+  diagonal shift that starts at `SFD42` (about 40% of the height).  The
+  panel raw rows (`SWEET FB: panel row 60/600/1218/1500`) confirm the
+  4-pixel groups in panel memory, e.g. `a0a0a05d` x4 then `d0bfce75`
+  x4.  Because the kernel fit copy is a straight pixel gather, the
+  CA-written source surface itself is the leading suspect.
+- The probe119 dylib (`3F44A1A5...`) already forces
+  `DRM_FORMAT_MOD_LINEAR` for imports and render targets, so "just use
+  linear" did not change the visible result.  That does not yet prove
+  the FBD is linear with row stride 4608; the runtime descriptor values
+  were never logged.
+- Static audit of Mesa 26.2.4 and the kernel found the intended path
+  already correct: `eagl.c` passes pitch 4608 and linear,
+  `panfrost_resource_from_handle()` honors `whandle->stride` through
+  the explicit layout, linear `init_slice_layout` sets
+  `row_stride_B = wsi_row_pitch_B`, and the linear color-attachment
+  emitter writes `MALI_BLOCK_FORMAT_LINEAR` with that row/surface
+  stride.  A blind stride change is not justified without runtime
+  numbers.
+
+### Diagnostic sweetgl build `diag-fbd-20261211`
+
+- Commit `8b5cceb` adds bounded logging on top of the linear patches:
+  - `eagl.c`: up to 8 `sweetgl: import surf <id> <w>x<h> plane <p>
+    whandle stride <n> off <n> mod <mod> fmt <fmt>` lines with the
+    exact winsys handle handed to Mesa;
+  - `pan_resource.c`: up to 16 `sweetgl: mesa create ...` lines with
+    the requested/chosen modifier; a `sweetgl: mesa import ...` line
+    with requested modifier, winsys stride/offset, and the layout Mesa
+    computed (`row`, `surf`, `base`) for every imported IOSurface;
+  - `pan_desc.c`: up to 32 deduplicated `sweetgl: FBD rt ...` lines
+    with extent, format, modifier, slice offset, row stride, surface
+    stride and base used for the render-target descriptor;
+  - `sweetgl.c`: screen line now ends with `diag-fbd-20261211`, so the
+    runtime log proves which dylib actually loaded.
+- `tests/test_sweetgl_linear_modifier.py` checks the log strings and
+  the build marker.  Full host suite **62 pass**.  Fixup re-run against
+  local `work/mesa-26.2.4` is idempotent, all seven patches "already
+  applied".
+- CI `48772869635` (`macos-15`) **success**.  Padded dylib
+  `319524D87698484F8CC50E83FEEA772C6AE38E633171B063777765AA19839B8B`
+  (67,108,864 B; unpadded 20,433,984 B), downloaded to
+  `work/sweetgl-diag-48772869635/`.  All new log strings and the
+  `diag-fbd-20261211` marker were verified present in both the padded
+  and unpadded binaries.
+
+### Probe120 boot image (same kernel, `sweetfb_dump=1`)
+
+- `work/build_probe120.py` (copy of build_probe119 with probe120
+  names) built the image with the unchanged probe119 kernel
+  `8A6BA6173D51DEF6F886E38AA35D6761A36145107FC7281A2502F13F2FA69386`.
+  Cmdline `work/probe120-payload-cmdline.txt` is 600 bytes: probe119's
+  602-byte line minus `a10touch_debug=1` plus `sweetfb_dump=1`
+  (608-byte payload limit).
+- Artifacts: `dist/boot-a10-probe120.img`
+  `9C7FB0C04653BF9D4AE6F125EB8126140697E2CA93B5FCF388C98A58A7D4A698`
+  (16,887,808 B); `dist/a10_probe120.zip`
+  `BDDC74DAAEF9B9DB312F813AB20726505D38688CBEC85B0C925D78A1CF4D7A86`;
+  report `work/probe120-final-artifacts.json`.  Boot inner-image
+  compare, payload/ZIP checks, `check_adt` (`0x82000000+0x66F00000`,
+  `cpus=2`), cmdline 600 bytes, and the LSE scan all pass.
+
+### Active step
+
+- Device is in iOS with no ADB/fastboot (`adb devices` empty), so the
+  diagnostic dylib and probe120 are not installed yet.  Need TWRP:
+  1. `python tools/a10_install_sweetgl.py --dylib
+     work/sweetgl-diag-48772869635/sweetgl.dylib --flash
+     dist/boot-a10-probe120.img`; confirm both readbacks.
+  2. Boot iOS, let it render, pull the log with
+     `tools/a10_log_pull.py`; grep `diag-fbd-20261211`, `import surf`,
+     `mesa import`, `mesa create`, `FBD rt`, `SFD frame`.
+  3. If `FBD rt` is linear with row 4608 and the `SFD frame 0
+     surface 2` dump is clean, investigate the kernel fit copy/panel
+     path; if the FBD is not linear/4608 or the source dump is combed,
+     fix the Mesa/GPU layout and rebuild.
+- After testing restore ramdisk first 64 MiB to `10AD...`.
