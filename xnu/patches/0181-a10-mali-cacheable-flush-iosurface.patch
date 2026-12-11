@@ -1,0 +1,41 @@
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index af3c45f..1def1cc 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -1189,17 +1189,15 @@ mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
+ 		}
+ 
+ 		vm_offset_t va = 0;
+-		if (bo->kernelMap != NULL) {
+-			/* Cached at BO creation: never map/release per submitted job. */
++		IOBufferMemoryDescriptor *buffer =
++		    OSDynamicCast(IOBufferMemoryDescriptor, bo->md);
++		if (buffer != NULL && buffer->getBytesNoCopy() != NULL) {
++			va = (vm_offset_t)buffer->getBytesNoCopy();
++		} else if (bo->kernelMap != NULL) {
+ 			va = (vm_offset_t)bo->kernelMap->getVirtualAddress();
+-		} else {
+-			IOBufferMemoryDescriptor *buffer =
+-			    OSDynamicCast(IOBufferMemoryDescriptor, bo->md);
+-			if (buffer != NULL && buffer->getBytesNoCopy() != NULL) {
+-				va = (vm_offset_t)buffer->getBytesNoCopy();
+-			}
+ 		}
+ 
++
+ 		if (bo->surface != NULL) {
+ 			surfaces++;
+ 			g_flush_surface_bos++;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 1b14087..75b2be0 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -711,7 +711,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		} else {
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
+ 			s->memory = mem;
+-			s->mapCache = kIOMapDefaultCache;
++			s->mapCache = kIOMapWriteCombineCache;
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
+ 			}

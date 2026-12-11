@@ -304,6 +304,15 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'dst\[x\] = row\[x\];' present '0180 scalar pixel copy'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'memcpy((void \*)(fPixels' absent '0180 no memcpy into panel'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'uint32_t \*dst = (uint32_t \*)(fPixels' absent '0180 no non-volatile panel dst'
+          # 0181: flush through the descriptor's cached kernel pointer first;
+          # the per-BO map is only a fallback.  Imported IOSurfaces are
+          # mapped write-combined so CPU/GPU traffic does not use the
+          # default cache policy.
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (buffer != NULL && buffer->getBytesNoCopy() != NULL) {' present '0181 cached buffer pointer preferred'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp '} else if (bo->kernelMap != NULL) {' present '0181 kernel map is fallback'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'va = (vm_offset_t)buffer->getBytesNoCopy();' present '0181 flush uses cached pointer'
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 's->mapCache = kIOMapWriteCombineCache;' present '0181 imported surface write-combined'
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 's->mapCache = kIOMapDefaultCache;' absent '0181 no default-cache import'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
