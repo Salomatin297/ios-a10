@@ -936,6 +936,94 @@ trace_vertex_color(GLint prog, GLenum itype, const void *indices, GLint first)
 static void trace_region(const char *when);
 static void trace_draw_state(GLint prog, GLenum mode, GLsizei count);
 
+/* size of the texture attached to the current framebuffer, without leaving it bound */
+static void
+attach_size(GLint tex, GLint *w, GLint *h)
+{
+	GLint active = GL_TEXTURE0, prev = 0;
+	if (tex <= 0) {
+		return;
+	}
+	if (tex < TEXSZ_MAX && tex_w[tex] > 0) {
+		*w = tex_w[tex];
+		*h = tex_h[tex];
+		return;
+	}
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0 + 14);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, w);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, h);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+	glActiveTexture((GLenum)active);
+}
+
+/*
+ * SWEETGL_TRACE: the first full-width draws in detail, wherever they happen.
+ * The first frame is drawn before any trace window opens, and that frame
+ * already has the half-screen diagonal: log the real primitive, the vertex
+ * data, the cull state and the render target, not the fbfetch path's 0/0.
+ */
+static void
+trace_first_draw(const char *call, GLenum mode, GLsizei count, GLint first, GLenum itype, const void *indices, GLint ebuf)
+{
+	static int shown;
+	GLint vp[4] = {0};
+	if (shown >= 48 || trace_left <= 0) {
+		return;
+	}
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] < 1000) {
+		return;
+	}
+	shown++;
+	GLint prog = 0, fb = 0, cull = 0, cmode = 0, front = 0, atttype = 0, attname = 0, attw = 0, atth = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	cull = glIsEnabled(GL_CULL_FACE);
+	glGetIntegerv(GL_CULL_FACE_MODE, &cmode);
+	glGetIntegerv(GL_FRONT_FACE, &front);
+	if (fb != 0) {
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+		    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &atttype);
+		if (atttype == GL_TEXTURE) {
+			glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attname);
+			attach_size(attname, &attw, &atth);
+		}
+	}
+	TRACE("detail %d %s mode %#x count %d first %d type %#x ebuf %d prog %d fb %d att %d %dx%d vp %d,%d %dx%d "
+	    "cull %d/%#x front %#x", shown, call, mode, count, first, itype, ebuf, prog, fb, attname, attw, atth,
+	    vp[0], vp[1], vp[2], vp[3], cull, cmode, front);
+	if (ebuf == 0 && indices != NULL) {
+		char line[160];
+		size_t len = (size_t)snprintf(line, sizeof(line), "  indices:");
+		for (GLsizei i = 0; i < count && i < 12 && len < sizeof(line) - 12; i++) {
+			GLuint ix = itype == GL_UNSIGNED_SHORT ? ((const GLushort *)indices)[i] :
+			    itype == GL_UNSIGNED_BYTE ? ((const GLubyte *)indices)[i] : ((const GLuint *)indices)[i];
+			len += (size_t)snprintf(line + len, sizeof(line) - len, " %u", ix);
+		}
+		TRACE("%s", line);
+	}
+	if (prog != 0) {
+		trace_draw_state(prog, mode, count);
+		trace_attrib(prog, "vertex_position", itype, ebuf == 0 ? indices : NULL, first);
+		trace_attrib(prog, "vertex_texcoord0", itype, ebuf == 0 ? indices : NULL, first);
+		trace_attrib(prog, "vertex_color", itype, ebuf == 0 ? indices : NULL, first);
+		for (int m = 0; m < 3; m++) {
+			char name[16];
+			GLfloat t[4] = {0};
+			snprintf(name, sizeof(name), "texmat%d", m);
+			GLint loc = glGetUniformLocation(prog, name);
+			if (loc >= 0) {
+				glGetUniformfv(prog, loc, t);
+				TRACE("  %s %.4g,%.4g,%.4g,%.4g", name, t[0], t[1], t[2], t[3]);
+			}
+		}
+	}
+}
+
 /* sampler and scale locations + 1 of programs with an fbfetch shader (0: none) */
 static GLint fbfetch_sampler[PROG_MAX], fbfetch_scale[PROG_MAX];
 static bool fbfetch_pending;    /* trace the region after this draw */
@@ -1166,6 +1254,7 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 	SGL_CUR(rctx);
 	draw_ring_add(mode, count);
 	bool fresh = draw_prep(mode, count);
+	trace_first_draw("DrawArrays", mode, count, first, 0, NULL, 0);
 	if (fresh) {
 		GLint prog = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -1189,7 +1278,10 @@ sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void
 {
 	SGL_CUR(rctx);
 	draw_ring_add(mode, count);
+	GLint ebuf_now = 0;
+	glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf_now);
 	bool fresh = draw_prep(mode, count);
+	trace_first_draw("DrawElements", mode, count, 0, type, indices, ebuf_now);
 	if (fresh) {
 		GLint prog = 0, ebuf = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -2239,10 +2331,13 @@ static const struct {
      *
      * 0x3d's template (noise_scale, sampler2D texture0, texcoordN) does
      * not declare s0 itself, unlike 0x1c/0x42, so a bare "s0" leaves the
-     * generated `gl_FragData[0] = s0;` undeclared.  It samples the layer
-     * through texture0 and keeps the noise body's own assignment.
+     * generated `gl_FragData[0] = s0;` undeclared.  Like the correct 0x2d
+     * noise filter (texture1 = noise), the base of this pass is the
+     * destination: gl_LastFragData[0], which fbfetch_rewrite turns into the
+     * framebuffer read.  Sampling texture0 (the 32x32 noise) as the base
+     * painted the magnified noise comb.
      */
-    {0x1c, "s0", 0xde}, {0x3d, "texture2D(texture0, texcoordN.xy)", 0xde}, {0x42, "s0", 0xde}};
+    {0x1c, "s0", 0xde}, {0x3d, "gl_LastFragData[0]", 0xde}, {0x42, "s0", 0xde}};
 
 static bool
 sgl_write_const(void *at, const void *val, size_t len, vm_prot_t back)
