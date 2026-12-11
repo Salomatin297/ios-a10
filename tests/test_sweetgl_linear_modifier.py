@@ -55,6 +55,23 @@ class LinearModifierPatchTests(unittest.TestCase):
         self.assertIn("whandle->modifier", text)
         self.assertIn("panfrost_best_modifier(screen, pres, fmt);", text)
 
+    def test_runtime_fbd_diagnostics_are_wired_in(self):
+        text = FIXUP.read_text(encoding="utf-8")
+        # Mesa logs the import inputs/layout, the create modifier and the
+        # values the modifier handler puts into the render-target descriptor.
+        self.assertIn("sweetgl: mesa import", text)
+        self.assertIn("sweetgl: mesa create", text)
+        self.assertIn("sweetgl: FBD rt", text)
+        self.assertIn("sweetgl log declaration", text)
+        self.assertIn("log FBD values", text)
+        # eagl logs what it hands to resource_from_handle; the screen line
+        # is the build marker that proves which dylib actually loaded.
+        eagl = (ROOT / "sweetgl" / "eagl.c").read_text(encoding="utf-8")
+        self.assertIn("sweetgl: import surf", eagl)
+        self.assertIn("whandle stride", eagl)
+        sweetgl = (ROOT / "sweetgl" / "sweetgl.c").read_text(encoding="utf-8")
+        self.assertIn("diag-fbd-20261211", sweetgl)
+
 
 if __name__ == "__main__":
     unittest.main()

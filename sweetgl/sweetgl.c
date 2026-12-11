@@ -116,7 +116,7 @@ sweetgl_init(void)
 				fscreen->get_param = sweetgl_get_param;
 				fscreen->set_background_context = sweetgl_set_background_context;
 				sweetgl_image_hooks(fscreen);  /* before any context: st checks them at creation */
-				sweet_drm_log("sweetgl: screen %s (%s)", screen->get_name(screen),
+				sweet_drm_log("sweetgl: screen %s (%s) diag-fbd-20261211", screen->get_name(screen),
 				    screen->get_vendor(screen));
 			}
 		}

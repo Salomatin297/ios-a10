@@ -169,5 +169,132 @@ panfrost_bo_munmap(struct panfrost_bo *bo)
 """,
           "force render targets linear")
 
+    # 7. Runtime diagnostics for the A10 surface corruption: log the exact
+    # modifier/stride/layout of every import and of the render targets, plus
+    # the values that go into the Mali render-target descriptor. The dylib's
+    # DRM shim provides sweet_drm_log() -> IOLog("SWEETGL: ...").
+    patch(m / "src/gallium/drivers/panfrost/pan_resource.c",
+"""#include "pan_util.h"
+
+static void
+panfrost_clear_depth_stencil""",
+"""#include "pan_util.h"
+
+/* sweetgl: descriptor diagnostics; the symbol lives in the dylib's DRM shim. */
+extern void sweet_drm_log(const char *fmt, ...);
+
+static void
+panfrost_clear_depth_stencil""",
+          "sweetgl log declaration")
+
+    patch(m / "src/gallium/drivers/panfrost/pan_resource.c",
+"""   rsc->plane.base = rsc->bo->ptr.gpu;
+   rsc->modifier_constant = true;
+
+   BITSET_SET(rsc->valid.data, 0);
+""",
+"""   rsc->plane.base = rsc->bo->ptr.gpu;
+   rsc->modifier_constant = true;
+
+   /* sweetgl: record the descriptor inputs and the layout Mesa computed. */
+   {
+      const struct pan_image_plane *plane = rsc->image.planes[whandle->plane];
+      const struct pan_image_slice_layout *sl =
+         plane != NULL ? &plane->layout.slices[0] : NULL;
+
+      sweet_drm_log(
+         "sweetgl: mesa import %ux%u fmt %d reqmod %#llx mod %#llx wsi %u off %u row %u surf %llu base %#llx",
+         templat->width0, templat->height0, (int)templat->format,
+         (unsigned long long)whandle->modifier, (unsigned long long)mod,
+         whandle->stride, (unsigned)whandle->offset,
+         sl != NULL ? sl->tiled_or_linear.row_stride_B : 0,
+         (unsigned long long)(sl != NULL ? sl->tiled_or_linear.surface_stride_B : 0),
+         (unsigned long long)rsc->plane.base);
+   }
+
+   BITSET_SET(rsc->valid.data, 0);
+""",
+          "log import layout")
+
+    patch(m / "src/gallium/drivers/panfrost/pan_resource.c",
+"""   uint64_t chosen_mod = DRM_FORMAT_MOD_LINEAR;
+   enum mali_texture_dimension dim =
+""",
+"""   uint64_t chosen_mod = DRM_FORMAT_MOD_LINEAR;
+   {
+      static unsigned logged;
+      if (logged++ < 16) {
+         sweet_drm_log("sweetgl: mesa create %ux%u fmt %d reqmod %#llx mod %#llx",
+                       pres->base.width0, pres->base.height0, (int)fmt,
+                       (unsigned long long)modifier,
+                       (unsigned long long)chosen_mod);
+      }
+   }
+   enum mali_texture_dimension dim =
+""",
+          "log create modifier")
+
+    patch(m / "src/panfrost/lib/pan_desc.c",
+"""#include "pan_util.h"
+
+#define PAN_BIN_LEVEL_COUNT 12
+""",
+"""#include "pan_util.h"
+
+/* sweetgl: descriptor diagnostics; the symbol lives in the dylib's DRM shim. */
+extern void sweet_drm_log(const char *fmt, ...);
+
+#define PAN_BIN_LEVEL_COUNT 12
+""",
+          "log declaration in pan_desc")
+
+    patch(m / "src/panfrost/lib/pan_desc.c",
+"""   struct mali_render_target_packed desc;
+   mod_handler->emit_color_attachment(&att, &desc);
+
+   /* Avoid mixing loads and stores on write-combined memory. */
+   pan_merge(&desc, &common, RGB_RENDER_TARGET);
+""",
+"""   struct mali_render_target_packed desc;
+   mod_handler->emit_color_attachment(&att, &desc);
+
+   /* sweetgl: the values the chosen modifier handler put in the FBD. */
+   {
+      const struct pan_image *image = pref.image;
+      const struct pan_image_plane *plane = image->planes[pref.plane_idx];
+      const struct pan_image_slice_layout *sl =
+         &plane->layout.slices[rt->first_level];
+      static uint64_t last_mod, last_base;
+      static uint32_t last_row, last_fmt, logged;
+
+      if (logged < 32 &&
+          (logged == 0 || last_mod != image->props.modifier ||
+           last_base != sl->offset_B ||
+           last_row != sl->tiled_or_linear.row_stride_B ||
+           last_fmt != (uint32_t)rt->format)) {
+         const char *name = image->props.modifier == DRM_FORMAT_MOD_LINEAR
+                               ? "linear"
+                               : "other";
+         logged++;
+         last_mod = image->props.modifier;
+         last_base = sl->offset_B;
+         last_row = sl->tiled_or_linear.row_stride_B;
+         last_fmt = (uint32_t)rt->format;
+         sweet_drm_log(
+            "sweetgl: FBD rt %ux%u fmt %d %s mod %#llx off %llu row %u surf %llu base %#llx",
+            image->props.extent_px.width, image->props.extent_px.height,
+            (int)rt->format, name, (unsigned long long)image->props.modifier,
+            (unsigned long long)sl->offset_B,
+            sl->tiled_or_linear.row_stride_B,
+            (unsigned long long)sl->tiled_or_linear.surface_stride_B,
+            (unsigned long long)(plane->base + sl->offset_B));
+      }
+   }
+
+   /* Avoid mixing loads and stores on write-combined memory. */
+   pan_merge(&desc, &common, RGB_RENDER_TARGET);
+""",
+          "log FBD values")
+
 if __name__ == "__main__":
     main()

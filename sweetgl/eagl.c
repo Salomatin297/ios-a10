@@ -1735,6 +1735,15 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 				.format = img.format,
 				.modifier = DRM_FORMAT_MOD_LINEAR,
 			};
+			{
+				static int imports_logged;
+				if (imports_logged++ < 8) {
+					sweet_drm_log("sweetgl: import surf %u %zux%zu plane %u whandle stride %u off %llu mod %#llx fmt %d",
+					    IOSurfaceGetID(s), w, h, plane, wh.stride,
+					    (unsigned long long)wh.offset,
+					    (unsigned long long)wh.modifier, img.format);
+				}
+			}
 			/* the resource takes the kernel bo; the prime fd is ours to close */
 			step = "mesa layout";
 			img.res = screen->resource_from_handle(screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
