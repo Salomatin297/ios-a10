@@ -2868,3 +2868,92 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   ZIP, LSE scans and full host suite (55) pass. Source artifacts
   `work/probe118-final-artifacts.json`. No other partitions were written.
   After testing restore `10AD...`.
+
+## 2026-12-11: Panfrost linear imports, patch 0181 / probe119
+
+### sweetgl: force imported IOSurfaces linear (no tiling, no AFBC)
+
+- `sweetgl/mesa-fixup.py` now patches Mesa Panfrost at both modifier
+  selection points: `panfrost_resource_from_handle()` uses
+  `DRM_FORMAT_MOD_LINEAR`, and `panfrost_resource_try_setup()` uses
+  `chosen_mod = DRM_FORMAT_MOD_LINEAR`. `eagl.c` already passed a linear
+  winsys modifier, but Mesa replaced it later; the two overrides cover
+  import and render-target paths. Marker-based patches are idempotent.
+- `tests/test_sweetgl_linear_modifier.py`; full suite **57 pass**.
+  Verified against local Mesa `work/mesa-26.2.4`: both overrides apply
+  cleanly (`force IOSurface imports linear`, `force render targets
+  linear`). Commit `517ba3c` on `diag/surface-dump-probe112`.
+- CI `48630044091` (`macos-15-intel`) stalled in Homebrew `Tools`
+  because no bottles were available and then failed `brew link
+  python@3.15` (`idle3.15`); runner-acquisition failure on `48647636281`
+  retry. Final `macos-15` run `48647636281`: **success** in 3m44s,
+  `Tools` / `Sources` / `Cached host tools` / Mesa host tools / `Mesa for
+  iOS + sweetgl.dylib` / `Check the library` all green.
+- Padded `sweetgl.dylib` (64 MiB) SHA256
+  `3F44A1A51B47F98F113A71C62C9B77AD72F123EEB395C74AE1B6FA9F338B7A52`
+  (unpadded 20,433,040 B). Installed into the first 64 MiB of
+  `arm64SURamDisk.dmg` with `tools/a10_install_sweetgl.py` in TWRP;
+  readback matched. No rebuild in the 0181 step.
+
+### patch 0181 / probe119: cacheable flush + write-combined surface
+
+- Source `work/patchgen-0181/final`, files `SweetMali.cpp` and
+  `SweetSurface.cpp`; generated
+  `xnu/patches/0181-a10-mali-cacheable-flush-iosurface.patch`
+  (1,508 B, SHA256
+  `082C99A6B8816598AF001E0DAD2F88BFEF3C4772C609427287A1FF53043CDC52`),
+  incremental after 0180.
+- `mali_flush_bos()` now resolves `IOBufferMemoryDescriptor` and prefers
+  `buffer->getBytesNoCopy()` for `FlushPoC_DcacheRegion`; the persistent
+  `bo->kernelMap` (`kIOMapWriteCombineCache`) is only the fallback. This
+  makes `dc civac` cover the cacheable lines that `AppleCLCD::present()`
+  reads. `IOSurfaceRootUserClient::create()` now sets
+  `s->mapCache = kIOMapWriteCombineCache` for imported IOSurfaces
+  instead of `kIOMapDefaultCache`.
+- `tests/test_a10_patch0181.py`; full suite **61 pass**. Patch applies on
+  the exact post-0180 CI buildtree (`work/probe119-buildtree/xnu`) and
+  the applied files match `patchgen-0181/final` byte-for-byte (LF base).
+  Only `SweetMali.cpp` + `SweetSurface.cpp`; no `ci/patchgen`,
+  `sweet_emmc.c`, `D:`, GPT, recovery, bootloader, modem, persist or
+  backups. Commit `b6685b6`.
+- CI `48679965178`: **success**. `Applying patch
+  .../0181-a10-mali-cacheable-flush-iosurface.patch`; no `Skipping patch`
+  for 0181; `ok   0181 cached buffer pointer preferred`,
+  `ok   0181 kernel map is fallback`,
+  `ok   0181 flush uses cached pointer`,
+  `ok   0181 imported surface write-combined`,
+  `ok   0181 no default-cache import`, `A10 port markers OK`; LSE scan
+  PASS.
+- `work/verify_probe119_kernel.py`: **PASS probe119 kernel contains the
+  0181 changes**. Binary checks: `mali_flush_bos` loads method offset
+  `0x308` (`getBytesNoCopy`) before `0x138` (`kernelMap->getVirtualAddress`)
+  and calls `OSMetaClassBase::safeMetaCast` before the map fallback;
+  `IOSurfaceRootUserClient::create` stores `0x400`
+  (`kIOMapWriteCombineCache`) to mapCache offset `0x220` and no longer
+  stores `wzr`; all 0175-0180 checks still pass (2 `mali_flush_bos`
+  calls, no coarse flush, `present` has 0 `memcpy`).
+- Probe119 built without rebuilding sweetgl:
+  `work/build_probe119.py`, reusing
+  `work/sweetgl-linear-48647636281/sweetgl.dylib`
+  (`3F44A1A5...`). Kernel
+  `8A6BA6173D51DEF6F886E38AA35D6761A36145107FC7281A2502F13F2FA69386`
+  (16,760,752 B); payload
+  `02C76944C338D53AB8CAEAB562BF31AD1283B3994D31C30B80713AC1F1ED4061`;
+  `Image` `1016C74457015BADA7A2987B1FEF84D32FC429CAC00A098E01E51699C7410AE0`;
+  `dist/boot-a10-probe119.img`
+  `10C7474324B9CD40EDE12BEC7BB4B4BF59C33B088132253459CEAECE654AB3D3`
+  (16,887,808 B); `dist/a10_probe119.zip`
+  `6599AD5974D17372281DCD14911B794F964C9908458CF7D92FFA06ED14021047`
+  (6,124,341 B). ADT `0x82000000+0x66F00000`; `cpus=2`;
+  `sweetfb_fit=1`; `sweetfb_stats=8`; 1125x2436; `sweet_mem4g=1`;
+  `sweetmali=1`; `CA_ENABLE_OGL=1`. Boot inner-image compare, payload,
+  ZIP, LSE scan and artifact report
+  `work/probe119-final-artifacts.json` pass.
+- **Probe119 flashed 2026-12-11** to `boot` only. Device in TWRP
+  recovery; current `boot` was probe118 `268F3420...`. Pushed
+  `boot-a10-probe119.img` to `/tmp/boot-probe119.img`, wrote with
+  `dd bs=4096 conv=fsync`, `sync`, removed the temp file; readback of
+  the first 16,887,808 bytes matches `10C74743...`. Device rebooted to
+  iOS; runtime not yet observed. No ramdisk, `D:`, GPT, recovery,
+  bootloader, modem, persist, backups or other partition was written.
+  Ramdisk still carries `3F44A1A5...`; restore `10AD...` after testing.
