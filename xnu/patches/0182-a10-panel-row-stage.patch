@@ -1,0 +1,209 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -129,6 +129,19 @@
+ static uint64_t sweet_fb_stat_last_swaps;
+ static uint64_t sweet_fb_stat_last_presents;
+ static uint32_t sweet_fb_stat_last_fit;
++/*
++ * probe128: where a present spends its time.  The GPU wait, the per-surface
++ * cache maintenance, the surface census, the panel copy and the final panel
++ * flush are summed separately and the first 32 presents each print one line,
++ * so the log can attribute the ~150 ms instead of guessing.
++ */
++static uint64_t sweet_fb_phase_wait_ns;
++static uint64_t sweet_fb_phase_surf_ns;
++static uint64_t sweet_fb_phase_stats_ns;
++static uint64_t sweet_fb_phase_copy_ns;
++static uint64_t sweet_fb_phase_tail_ns;
++static uint32_t sweet_fb_phase_logged;
++#define SWEET_FB_PHASE_LOG 32
+ /* Size the framebuffer reports to userland; HID uses the same space. */
+ static uint32_t sweet_fb_logical_w;
+ static uint32_t sweet_fb_logical_h;
+@@ -167,6 +180,7 @@
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
++	uint32_t     *fRowStage;        /* cacheable row buffer for panel writes */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+ 	IOLock       *fLock;            /* swaps and client list */
+@@ -272,6 +286,16 @@
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	/*
++	 * probe128: a cacheable row buffer.  The panel mapping is normal
++	 * non-cacheable memory; gathering pixels into cacheable memory and
++	 * writing each row with memcpy turns one 32-bit bus store per pixel
++	 * into one 16-byte store per four pixels.
++	 */
++	fRowStage = (uint32_t *)IOMallocData((size_t)fWidth * 4);
++	if (fRowStage == NULL) {
++		IOLog("SWEET FB: no row stage, scalar panel stores\n");
++	}
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -586,11 +610,20 @@
+ 	}
+ }
+ 
++static inline uint64_t
++sweet_fb_ns_since(uint64_t t0)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns;
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 	uint64_t seq = fPresentSeq;
++	uint64_t t_phase;
+ 
+ 	/*
+ 	 * Wait for the GPU jobs that produced this record, and only those.
+@@ -599,11 +632,13 @@
+ 	 * the panel copy for seconds.  fPresentSeq was captured by swap().
+ 	 * The idle fallback keeps the old behaviour when the queue is off.
+ 	 */
++	t_phase = mach_absolute_time();
+ 	if (seq != 0) {
+ 		sweet_mali_wait_seq(seq);
+ 	} else {
+ 		sweet_mali_wait_idle();
+ 	}
++	sweet_fb_phase_wait_ns += sweet_fb_ns_since(t_phase);
+ 
+ 	if (sweet_fb_frames_logged < 8) {
+ 		sweet_fb_frames_logged++;
+@@ -674,7 +709,9 @@
+ 				 * its sequence, so a render target missing
+ 				 * from that list is still read coherently.
+ 				 */
++				t_phase = mach_absolute_time();
+ 				FlushPoC_DcacheRegion(sbase, (size_t)slen);
++				sweet_fb_phase_surf_ns += sweet_fb_ns_since(t_phase);
+ 				uint32_t q0 = 0, qm = 0, qe = 0;
+ 				memcpy(&q0, base + (uint64_t)sy * s->bytesPerRow +
+ 				    (uint64_t)sx * 4, 4);
+@@ -698,6 +735,7 @@
+ 					uint32_t nz = 0, ns = 0, maxv = 0;
+ 					uint64_t sum = 0;
+ 					uint32_t clock = 0;
++					t_phase = mach_absolute_time();
+ 					for (uint32_t yy = 0; yy < sh0; yy += 7) {
+ 						const uint32_t *row = (const uint32_t *)
+ 						    (base + (uint64_t)(sy + yy) * s->bytesPerRow +
+@@ -727,6 +765,7 @@
+ 					    (unsigned long long)sum, maxv, clock,
+ 					    dx, dy, w, h, sweet_fb_fit,
+ 					    sweet_fb_fit_copies, sweet_fb_fit_rejects);
++					sweet_fb_phase_stats_ns += sweet_fb_ns_since(t_phase);
+ 				}
+ 			}
+ 			if (sweet_fb_pix_logged < 12) {
+@@ -791,21 +830,46 @@
+ 				/*
+ 				 * Nearest neighbour with 16.16 fixed point source
+ 				 * steps: one add and shift per output pixel.
++				 *
++				 * probe128: the panel is normal non-cacheable
++				 * memory, and one scalar 32-bit store per pixel
++				 * costs ~130 ns on this bus (~150 ms for a
++				 * 720x1560 frame).  Gather the row into the
++				 * cacheable stage buffer, then memcpy it to the
++				 * panel: the kernel memcpy writes stp register
++				 * pairs, 16 bytes per store, one quarter of the
++				 * transactions for the same pixels.
+ 				 */
+ 				int64_t xstep = ((int64_t)sw << 16) / pw;
+ 				int64_t xacc = ((int64_t)(x0 - pdx) *
+ 				    ((int64_t)sw << 16)) / pw;
++				uint32_t *stage = fRowStage;
++				t_phase = mach_absolute_time();
+ 				for (int32_t y = y0; y < y1; y++) {
+ 					int32_t v = sy + (int32_t)((int64_t)(y - pdy) * sh / ph);
+-					volatile uint32_t *dst = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+ 					const uint32_t *row = (const uint32_t *)(src + s->offset +
+ 					    (uint64_t)v * s->bytesPerRow);
+ 					int64_t acc = xacc;
+-					for (int32_t x = x0; x < x1; x++) {
+-						dst[x] = row[sx + (int32_t)(acc >> 16)];
+-						acc += xstep;
++					if (stage != NULL) {
++						uint32_t *sp = stage;
++						for (int32_t x = x0; x < x1; x++) {
++							*sp++ = row[sx + (int32_t)(acc >> 16)];
++							acc += xstep;
++						}
++						memcpy((void *)(fPixels +
++						    (uint64_t)y * fRowBytes +
++						    (uint64_t)x0 * 4), stage,
++						    (size_t)(x1 - x0) * 4);
++					} else {
++						volatile uint32_t *dst = (volatile uint32_t *)
++						    (fPixels + (uint64_t)y * fRowBytes);
++						for (int32_t x = x0; x < x1; x++) {
++							dst[x] = row[sx + (int32_t)(acc >> 16)];
++							acc += xstep;
++						}
+ 					}
+ 				}
++				sweet_fb_phase_copy_ns += sweet_fb_ns_since(t_phase);
+ 
+ 				if (sweet_fb_fit_logged < 8) {
+ 					sweet_fb_fit_logged++;
+@@ -871,16 +935,21 @@
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
++			/*
++			 * probe128: one memcpy per row (16-byte stores) instead
++			 * of a scalar volatile store per pixel.
++			 */
++			t_phase = mach_absolute_time();
+ 			for (int32_t y = 0; y < h; y++) {
+-				volatile uint32_t *dst = (volatile uint32_t *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
+-				const uint32_t *row = (const uint32_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
+-				for (int32_t x = 0; x < w; x++) {
+-					dst[x] = row[x];
+-				}
+-			}
++				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
++				    (size_t)w * 4);
++			}
++			sweet_fb_phase_copy_ns += sweet_fb_ns_since(t_phase);
+ 		}
+ 		s->release();
+ 	}
++	t_phase = mach_absolute_time();
+ 	/*
+ 	 * One-shot dump of the panel itself (0xEC000000): after the wait,
+ 	 * the surface flush and the fit copy, this is what the display link
+@@ -928,6 +997,20 @@
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);
+ 	}
++	sweet_fb_phase_tail_ns += sweet_fb_ns_since(t_phase);
++	if (sweet_fb_phase_logged < SWEET_FB_PHASE_LOG) {
++		sweet_fb_phase_logged++;
++		IOLog("SWEET FB: phase %u wait %llu us surf %llu us stats %llu us copy %llu us tail %llu us fc %u\n",
++		    sweet_fb_phase_logged,
++		    sweet_fb_phase_wait_ns / 1000, sweet_fb_phase_surf_ns / 1000,
++		    sweet_fb_phase_stats_ns / 1000, sweet_fb_phase_copy_ns / 1000,
++		    sweet_fb_phase_tail_ns / 1000, sweet_fb_fit_copies);
++		sweet_fb_phase_wait_ns = 0;
++		sweet_fb_phase_surf_ns = 0;
++		sweet_fb_phase_stats_ns = 0;
++		sweet_fb_phase_copy_ns = 0;
++		sweet_fb_phase_tail_ns = 0;
++	}
+ }
+ 
+ bool

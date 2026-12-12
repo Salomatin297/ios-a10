@@ -298,12 +298,16 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (bo->kernelMap != NULL) {' present '0179 flush prefers kernel map'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'buffer->getBytesNoCopy() != NULL' present '0179 buffer fallback is guarded'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (OSDynamicCast(IOBufferMemoryDescriptor, md) == NULL) {' absent '0179 no old buffer-type map gate'
-          # 0180: scalar volatile stores to write-combined panel memory;
-          # do not let clang widen them to 128-bit vector stores.
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'volatile uint32_t \*dst' present '0180 volatile panel destinations'
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'dst\[x\] = row\[x\];' present '0180 scalar pixel copy'
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'memcpy((void \*)(fPixels' absent '0180 no memcpy into panel'
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'uint32_t \*dst = (uint32_t \*)(fPixels' absent '0180 no non-volatile panel dst'
+          # 0180 first made the panel copy scalar volatile to keep clang from
+          # widening the stores; 0182 supersedes that: one 32-bit store per
+          # pixel to normal non-cacheable memory measured ~150 ms per
+          # 720x1560 frame, so each scaled row is now gathered in a cacheable
+          # stage buffer and written with memcpy (16-byte stp stores).
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'fRowStage = (uint32_t \*)IOMallocData' present '0182 cacheable row buffer'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'memcpy((void \*)(fPixels' present '0182 memcpy panel rows'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'dst\[x\] = row\[x\];' absent '0182 scalar panel copy removed'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_fb_phase_copy_ns' present '0182 present phase timing'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'SWEET FB: phase %u wait' present '0182 present phase log'
           # 0181: flush through the descriptor's cached kernel pointer first;
           # the per-BO map is only a fallback.  Imported IOSurfaces are
           # mapped write-combined so CPU/GPU traffic does not use the

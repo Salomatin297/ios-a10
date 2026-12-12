@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -70,7 +71,8 @@ class LinearModifierPatchTests(unittest.TestCase):
         self.assertIn("sweetgl: import surf", eagl)
         self.assertIn("whandle stride", eagl)
         sweetgl = (ROOT / "sweetgl" / "sweetgl.c").read_text(encoding="utf-8")
-        self.assertIn("diag-fbd-20261211", sweetgl)
+        # The exact stamp changes per probe; require the shape only.
+        self.assertRegex(sweetgl, r"diag-[a-z0-9]+-\d{8}")
 
 
 if __name__ == "__main__":
