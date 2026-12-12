@@ -3463,3 +3463,52 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   probe127 round trip).  Phone in TWRP.  No other partition written.
 - `dist/boot-a10-probe127.img` `0CAA1C86...` and
   `dist/a10_probe127.zip` kept for reference.
+
+## 2026-12-12: probe128/129 - panel copy 27/156 ms split; touch backlog drain
+
+### probe128 (patch 0182) result
+
+- `dist/logs/probe128/a10-sweetlog.txt` (526 KB): phase timing split
+  the present.  Fast frames `surf ~2340 us, copy 26.9 ms, tail ~944 us`;
+  slow frames `surf ~1450-1490 us, copy 155-156 ms, tail ~537 us`.
+  Slow stretches follow touch/animation, and both surfaces 2 and 3
+  appear in fast and slow phases, so the 156 ms is not a surface-2
+  mapping problem.
+- Mapping audit: normal IOSurfaces are `IOBufferMemoryDescriptor`
+  memory read through `getBytesNoCopy()` (cacheable; the `cache 1792`
+  geom value is the IOSurface property).  `fRowStage` is cacheable
+  `IOMallocData`.  The only non-cacheable destination is the panel:
+  `IOMemoryDescriptor::withPhysicalAddress` + `kIOMapWriteCombineCache`.
+- Touch: `A10 TOUCH: event queue overflow (36-52), clearing` appears
+  around every swipe; the poll loop cleared the IC queue when more
+  than 31 events were queued, so all move events were discarded and
+  SpringBoard saw down/up at one point (long press).
+
+### probe129 (patch 0183): write-back panel map, gather/panel split, queue drain
+
+- Source `work/probe129/`; patch
+  `xnu/patches/0183-a10-panel-wb-touch-backlog.patch` (two files:
+  `SweetFramebuffer.cpp` after 0182, `a10_touch.c` after 0169).
+  `sweetfb_wb=1` maps the panel `kIOMapCopybackCache`; the existing
+  end-of-present `dc civac` makes it coherent for scanout, and the
+  write-combined mapping remains the default/fallback.  Fit copies
+  now report gather vs panel time and prefetch source rows 128 px
+  ahead; the direct branch counts as panel time.  Touch batch size is
+  64 (the IC status field is 6 bits), a deep backlog is drained and
+  logged (`A10 TOUCH: backlog %d events, draining`) instead of
+  clearing the queue.
+- Commit `85ff519` + marker fix `7ea2d0e`; CI `49000332373` green in
+  ~7m50s (build, LSE scan, all A10 markers).  The first run
+  `48995293236` built and passed every 0183 marker but failed the old
+  0182 log-format marker because 0183 extends the same line; marker is
+  now `SWEET FB: phase %u`.
+- Kernel `5C678186...`, 16,761,200 B.  Boot
+  `4214F4EC...`, 16,889,856 B; ZIP `732F669C...`, 6,124,663 B;
+  report `work/probe129-final-artifacts.json`.
+- Flashed `boot` only (`work/flash_boot_verified.py`), readback
+  matched.  Ramdisk first 64 MiB still holds probe126 dylib
+  `84BC3029...`; test boot cmdline adds `sweetfb_wb=1` to probe128's.
+- Device rebooted on probe129 `4214F4EC...` for the user swipe/UI
+  test.  Next: pull the log to `dist/logs/probe129`, compare
+  gather/panel and touch backlog lines, then restore ramdisk `10AD...`
+  and boot probe122 `E4723CB7...`.
