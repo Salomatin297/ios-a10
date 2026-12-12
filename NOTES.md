@@ -3284,3 +3284,75 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
 - Next: install the CI dylib, reboot on probe122 boot, pull the log and
   read the dump at the first black full-screen pass after a bright one.
   Restore ramdisk `10AD...` after testing.
+
+## 2026-12-12: probe125 result - program 7 (fn 0x42) erases the composed frame
+
+### Build and install
+
+- probe125 commit `d434b9f`, CI `48974369080` (`macos-15`) success;
+  padded dylib `70C2B8FC5C3F7D40430C7F674A9F60A5CB30C178DE9EB28377C167A35C090720`,
+  installed into the ramdisk first 64 MiB with a matching readback,
+  rebooted on probe122 boot `E4723CB7...`.
+
+### Result (`dist/logs/probe125/a10-sweetlog.txt`, 6141 lines)
+
+- User: "Чернеет как раньше. Кнопка включения на часы не влияет, но
+  зеленая полоса начинает мигать. Телефон в TWRP."  The compositor
+  still presents the same deterministic black frame; the green bar
+  shows the presentation path stays alive.
+- The dark-frame dumps now capture the real transition.  Ring dumps:
+  lines 1937, 2840, 3453, 3626, 3820, 4733, 4954, 5138, 5681.
+- Bright fc8: `SWEET FB: stats 2 ... sum 1118526 max ffffffff` (line
+  3606).  The next full-screen noise pass (line 3814, draw 183) reads
+  `before 0,0 1125x2436 mean 000000ff max 00`; fc9 and all later frames
+  present `sum 54031 max ff020201`, identical to fc0.
+- The clock reaches fb1 in the black frame: draw 160 (`prog 23`, region
+  `181,261 763x413`) turns the region from `mean 060606ff max 1f` into
+  `mean 303030ff max e7` (lines 3788-3790).  Nothing else writes that
+  region before the noise pass.
+- The only full-surface draw into fb1 between the clock and the noise
+  pass is **draw 182, program 7**: `mode 0x4 count 6 prog 7 fb 1
+  tex0 0 scissor 0 837,2136 150x150` (ring lines 4004, 4917, 5138,
+  5681).  Scissor test is off, so the whole 1125x2436 target is
+  written.  Draw 183 (`prog 9`, fbfetch noise) then reads black.
+- fc8's tail has the same camera-button/status sequence but **without**
+  program 7: draws 129-135 are `prog 39,41,43,45,47,5,9`; fc9's tail
+  is `prog 39,41,43,45,47,5,7,9` (draws 176-183).  Every later frame
+  repeats the extra program-7 draw.
+- `program 7 = shaders 1 6`; fragment function `0x42`, which was
+  `MISSING` in probe106 and is one of our `s0` approximations
+  (`sgl_texfns`).  At the erasing draw it samples unit 0 with texture 0
+  unbound, blend off.  `s0` on an unbound texture is opaque black.
+- Color clears are all `0,0,0,0` and scissored; the
+  `fill_round_rect`/`fill_color_rect` hooks are only the 150x150
+  `837,2136` region.  The full-surface clear `fb 13` happens only after
+  the black transition.  So program 7 is the eraser, not a clear.
+
+### Why the extra draw appears
+
+- `0x42` is CA's "function without an OpenGL ES shader" path.  The
+  hakios reference port (`ref/hakios/userland/src/eagl.c:1756-1770`)
+  documents the same case: CA draws the lock-screen wallpaper/clock
+  with no usable program; where a whole-surface draw has no texture,
+  they leave it drawing nothing because using the vertex color alone
+  paints the screen white.  Our `s0` fallback instead writes opaque
+  black, so the same no-op draw erases the clock.
+- The draw starts appearing when CA begins redrawing the wallpaper
+  layer without a texture (after fc8).  It is not a clear and not the
+  fbfetch path.
+
+### probe126 plan
+
+- Skip program-7 draws whose sampler unit 0 has no texture
+  (`unit_held[0] == 0`) and log the skipped draw with state and vertex
+  data (first few only).  This is the "draw nothing" behavior the
+  hakios port uses for the no-texture case and leaves textured draws
+  and the frame-start chain otherwise intact.
+- Keep the probe125 dumps enabled for the first skipped draw so the
+  log proves the clock was present before the skip and survives after.
+- Build with `gh workflow run sweetgl.yml --ref
+  diag/surface-dump-probe112 -f runner=macos-15`, install via
+  `python tools/a10_install_sweetgl.py --dylib <new>`, verify readback,
+  reboot on probe122 boot, pull `dist/logs/probe126`.
+- Restore the ramdisk to `10AD...` after testing
+  (`--restore work/a10-ramdisk-before-probe109-64m.bin`).

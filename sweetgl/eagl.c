@@ -1405,11 +1405,52 @@ sweetgl_draw_ring_dump(void)
 	}
 }
 
+/*
+ * probe126: program 7 is CA's no-OpenGL-shader path (fragment function
+ * 0x42, one of the MISSING table entries we approximated with "s0").
+ * When its sampler unit has no texture, "s0" reads an incomplete texture
+ * and writes opaque black; CA's other ports leave such whole-surface
+ * no-texture draws drawing nothing.  The extra program-7 draw after the
+ * clock pass is exactly that and erased the lock screen (probe125 draws
+ * 160 -> 182 -> 183).  Skip it and log the first few skips with the
+ * destination and vertex data, so the log shows the content was there.
+ */
+static bool
+skip_untextured_prog7(GLenum mode, GLsizei count, GLenum itype, const void *indices, GLint first)
+{
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (prog != 7 || unit_2d[0] != 0) {
+		return false;
+	}
+	static unsigned shown;
+	if (shown < 12 && trace_left > 0) {
+		shown++;
+		GLint fb = 0;
+		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+		TRACE("skip prog 7 untextured draw %u mode %#x n %d fb %d", draw_ring_n - 1, mode, count, fb);
+		trace_draw_state(prog, mode, count);
+		trace_attrib(prog, "vertex_position", itype, indices, first);
+		trace_attrib(prog, "vertex_color", itype, indices, first);
+		/* the destination before the skip: the clock must still be there */
+		static unsigned region_shown;
+		if (region_shown < 2) {
+			region_shown++;
+			trace_region("before skip");
+		}
+	}
+	return true;
+}
+
 void
 sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 {
 	SGL_CUR(rctx);
 	draw_ring_add(mode, count);
+	if (skip_untextured_prog7(mode, count, 0, NULL, first)) {
+		SGL_POST(65);
+		return;
+	}
 	bool fresh = draw_prep(mode, count);
 	trace_first_draw("DrawArrays", mode, count, first, 0, NULL, 0);
 	if (fresh) {
@@ -1437,6 +1478,10 @@ sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void
 	draw_ring_add(mode, count);
 	GLint ebuf_now = 0;
 	glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf_now);
+	if (skip_untextured_prog7(mode, count, type, ebuf_now == 0 ? indices : NULL, 0)) {
+		SGL_POST(67);
+		return;
+	}
 	bool fresh = draw_prep(mode, count);
 	trace_first_draw("DrawElements", mode, count, 0, type, indices, ebuf_now);
 	if (fresh) {
