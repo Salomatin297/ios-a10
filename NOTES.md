@@ -3106,3 +3106,63 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   4. Restore the ramdisk:
      `python tools/a10_install_sweetgl.py --restore
      work/a10-ramdisk-before-probe109-64m.bin` (`10AD...`).
+
+## 2026-12-12: probe121 fix confirmed; probe122 black frame traced to fbfetch feedback
+
+### Probe121 (dylib 8E996BA9..., boot probe120 9C7FB0C0...)
+
+- `dist/logs/probe121/a10-sweetlog.txt` (6134 lines):
+  `texture function 0x3d = gl_LastFragData[0]: installed`;
+  the comb/stripes are gone, and the user saw the lock screen
+  (white clock, green battery, camera icon) before it went black.
+- No SpringBoard/backboardd crash.  The `SMP P ...` stack dumps are the
+  planned `a10prof` sampler (`sweet_sample.c`, boot-arg
+  `a10prof=15 a10prof_at=150`), not a fault.  SpringBoard[27] runs from
+  the start; the compositor just stops presenting new frames.
+- `SWEET FB` 10 s windows: first frames at ~119 s (4 swaps), lock-screen
+  burst at ~183-194 s (`8 swaps, 8 fit copies`), then 0-1 swaps
+  per window; user power/touch attempts at ~246-331 s present only
+  black.  One `display off/on` pair at ~120/182 s; `backlight off/on`
+  at the same points; the backlight stays on afterwards.
+- The kernel has no brightness path (iOS cannot dim the LM3632), so the
+  panel really is on during the black screen.
+
+### Probe122 (boot E4723CB7..., same kernel/dylib, `sweetfb_stats=200 sweetfb_bar=1`)
+
+- Green 24-px bar painted after every fit copy: the user reports the
+  screen goes black but **the green bar remains** - panel, DSI and the
+  presentation path are alive; the presented surface itself is black.
+- `stats` by frame (`sum`/`max` of the sampled surface):
+  - fc 0 `sum 54031 max ff020201` (first present)
+  - fc 1-2 `sum ~500000 max ffffffff`
+  - fc 3 `sum 250707 max ff727271`
+  - fc 4 `sum 81001 max ff090708`
+  - fc 5-7 bright `sum 1127736/1115047/1116199 max ffffffff`
+    (lock screen)
+  - fc 8-20 all `sum 54031 max ff020201` - identical to fc 0,
+    an opaque deterministic near-black/noise frame.
+- Draw immediately before fc 8 (line 3548):
+  `trace fbfetch draw 10 of prog 9: fb 2 texture 4 1125x2436`,
+  `vp 0,0 1125x2436`, `scissor 0,0 1125x2436`, `blend 0`,
+  `uniforms ... noise_scale=0.0156`; then `swap 12` presents fc 8.
+  No other draw follows it.  The fbfetch shader samples the active
+  render target (fb texture 4 on unit 15), i.e. a feedback loop; on
+  Mali the read returns black, so the full-screen noise pass writes
+  opaque near-black over the lock screen.  This matches fc 8+ being
+  constant until the next bright frame would be drawn.
+- Note: `prog 9` also appears earlier (`fbfetch draw 1..`) when the
+  destination is legitimately black, so the early draws looked fine.
+- Runtime confirms the 0x3d destination-base fix (`gl_LastFragData[0]`)
+  is right; only the fbfetch delivery (sampling the live target) is
+  wrong.
+
+### Next
+
+- `fbfetch_bind` must not bind the render target itself: copy the
+  framebuffer into a separate texture (`glCopyTexSubImage2D`) before
+  the fbfetch draw, bind that copy on unit 15, keep the 0x3d fix.
+  Rebuild via `gh workflow run sweetgl.yml --ref
+  diag/surface-dump-probe112 -f runner=macos-15`.
+- probe122 boot `E4723CB7...` may stay for the retest (the green bar is
+  useful); rebuild a clean boot without `sweetfb_bar` afterwards.
+- Restore ramdisk `10AD...` after testing.

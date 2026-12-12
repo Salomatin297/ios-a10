@@ -296,10 +296,13 @@ tex_size_bound(GLenum target, GLint level, GLsizei w, GLsizei h)
 
 /*
  * GL_EXT_shader_framebuffer_fetch on a GPU without it: gl_LastFragData[0]
- * becomes a read of the framebuffer's own texture at the fragment, bound
- * to FBFETCH_UNIT before each draw after a flush (texture barrier). Reads
- * see the framebuffer as it was before the draw, not earlier primitives of
- * the same draw. ponytail: CA's draws are quads that do not overlap themselves.
+ * becomes a read of a copy of the framebuffer at the fragment, bound to
+ * FBFETCH_UNIT before each draw.  The framebuffer's own texture must not be
+ * sampled: it is the active render target, a feedback loop that Mali
+ * returns black for (the full-screen 0x3d noise pass erased the lock
+ * screen).  The copy is taken before the draw, so reads see the framebuffer
+ * as it was then, not earlier primitives of the same draw. ponytail: CA's
+ * draws are quads that do not overlap themselves, so one copy per draw.
  */
 #define FBFETCH_UNIT 15
 #define FBFETCH_MAX 512
@@ -1027,6 +1030,9 @@ trace_first_draw(const char *call, GLenum mode, GLsizei count, GLint first, GLen
 /* sampler and scale locations + 1 of programs with an fbfetch shader (0: none) */
 static GLint fbfetch_sampler[PROG_MAX], fbfetch_scale[PROG_MAX];
 static bool fbfetch_pending;    /* trace the region after this draw */
+/* the destination copy sampled by an fbfetch draw (never the live render target) */
+static GLuint fbfetch_copy;
+static GLint fbfetch_copy_w, fbfetch_copy_h;
 
 static void
 fbfetch_link(GLuint program)
@@ -1049,11 +1055,44 @@ fbfetch_link(GLuint program)
 	}
 }
 
-/* before a draw of an fbfetch program: the framebuffer's texture on FBFETCH_UNIT, flushed */
+/*
+ * Make fbfetch_copy hold the current framebuffer's colour and leave it
+ * bound to FBFETCH_UNIT.  The copy is RGBA8 regardless of the attachment's
+ * format, so sampling it returns the same logical colour gl_LastFragData
+ * would.  glCopyTexSubImage2D reads the framebuffer bound for drawing, so
+ * it must be called with the destination framebuffer still bound.  Only the
+ * scissored region is copied: fragments outside it are never shaded, and
+ * the texture keeps the destination's absolute texel coordinates.
+ */
+static bool
+fbfetch_copy_target(GLint w, GLint h, GLint x, GLint y, GLint cw, GLint ch)
+{
+	if (w <= 0 || h <= 0 || cw <= 0 || ch <= 0) {
+		return false;
+	}
+	if (fbfetch_copy == 0) {
+		glGenTextures(1, &fbfetch_copy);
+	}
+	glBindTexture(GL_TEXTURE_2D, fbfetch_copy);
+	if (w != fbfetch_copy_w || h != fbfetch_copy_h) {
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		fbfetch_copy_w = w;
+		fbfetch_copy_h = h;
+	}
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, x, y, cw, ch);
+	return true;
+}
+
+/* before a draw of an fbfetch program: a copy of the framebuffer on FBFETCH_UNIT, flushed */
 static void
 fbfetch_bind(GLint prog)
 {
 	GLint fb = 0, type = 0, att = 0, w = 0, h = 0, active = GL_TEXTURE0;
+	GLint x = 0, y = 0, cw = 0, ch = 0;
 	if (prog <= 0 || prog >= PROG_MAX || fbfetch_sampler[prog] == 0) {
 		return;
 	}
@@ -1069,16 +1108,41 @@ fbfetch_bind(GLint prog)
 		return;
 	}
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
-	glActiveTexture(GL_TEXTURE0 + FBFETCH_UNIT);
-	glBindTexture(GL_TEXTURE_2D, (GLuint)att);
-	unit_held[FBFETCH_UNIT] = (GLuint)att;
 	if (att < TEXSZ_MAX && tex_w[att] > 0) {
 		w = tex_w[att];
 		h = tex_h[att];
 	} else {
+		glActiveTexture(GL_TEXTURE0 + FBFETCH_UNIT);
+		glBindTexture(GL_TEXTURE_2D, (GLuint)att);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
 	}
+	x = 0;
+	y = 0;
+	cw = w;
+	ch = h;
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		GLint sc[4] = {0};
+		glGetIntegerv(GL_SCISSOR_BOX, sc);
+		GLint x1 = sc[0] < 0 ? 0 : sc[0] > w ? w : sc[0];
+		GLint y1 = sc[1] < 0 ? 0 : sc[1] > h ? h : sc[1];
+		GLint x2 = sc[0] + sc[2] > w ? w : sc[0] + sc[2] < 0 ? 0 : sc[0] + sc[2];
+		GLint y2 = sc[1] + sc[3] > h ? h : sc[1] + sc[3] < 0 ? 0 : sc[1] + sc[3];
+		if (x2 > x1 && y2 > y1) {
+			x = x1;
+			y = y1;
+			cw = x2 - x1;
+			ch = y2 - y1;
+		}
+	}
+	glActiveTexture(GL_TEXTURE0 + FBFETCH_UNIT);
+	GLuint sample = (GLuint)att;
+	if (fbfetch_copy_target(w, h, x, y, cw, ch)) {
+		sample = fbfetch_copy;
+	} else {
+		glBindTexture(GL_TEXTURE_2D, (GLuint)att);
+	}
+	unit_held[FBFETCH_UNIT] = sample;
 	glActiveTexture((GLenum)active);
 	glUniform1i(fbfetch_sampler[prog] - 1, FBFETCH_UNIT);
 	if (fbfetch_scale[prog] > 0) {
@@ -1089,7 +1153,8 @@ fbfetch_bind(GLint prog)
 	static uint8_t traced[PROG_MAX];
 	if (trace_left > 0 && win_left == 0 && traced[prog] < 12) {
 		traced[prog]++;
-		TRACE("fbfetch draw %d of prog %d: fb %d texture %d %dx%d", traced[prog], prog, fb, att, w, h);
+		TRACE("fbfetch draw %d of prog %d: fb %d texture %d %dx%d copy %d %d,%d %dx%d", traced[prog], prog, fb, att,
+		    w, h, sample != (GLuint)att ? (int)fbfetch_copy : 0, x, y, cw, ch);
 		trace_draw_state(prog, 0, 0);
 		trace_region("before");
 		fbfetch_pending = true;
