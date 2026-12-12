@@ -3356,3 +3356,63 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   reboot on probe122 boot, pull `dist/logs/probe126`.
 - Restore the ramdisk to `10AD...` after testing
   (`--restore work/a10-ramdisk-before-probe109-64m.bin`).
+
+## 2026-12-12: probe126 result - lock screen stays; program-7 skip is the fix
+
+### Build, install, test
+
+- probe126 commit `093f3c6`, CI `48976898712` (`macos-15`) success in
+  ~5 min; padded dylib
+  `84BC302947FB3D6B446E418BC6477A66BD90CB3DCAED8EA588D6231D5438D404`
+  (unpadded `2797A473...`, contains `diag-probe126-20261212` and
+  `skip prog 7 untextured draw`), installed into the ramdisk first
+  64 MiB with a matching readback, rebooted on probe122 boot
+  `E4723CB7...`.
+- User: the lock screen **stays**; the clock updates its time; clock,
+  date, battery and camera icons are visible.  The wallpaper itself is
+  not drawn (background plain), and swiping toward the home screen
+  opened the wallpaper editor instead (very slow).  Phone left in TWRP.
+
+### Log (`dist/logs/probe126/a10-sweetlog.txt`, 8348 lines)
+
+- `diag-probe126-20261212` at line 1112.
+- The skip fires where probe125 saw the eraser: line 3784
+  `skip prog 7 untextured draw 175 ... fb 1`, state
+  `scissor 0 837,2136 150x150`, then `fbfetch draw 9 of prog 9` at
+  line 3789 reads `before 0,0 1125x2436 mean 060606ff max ff` (the
+  clock is still there; probe125 read `max 00` at the same point).
+  After the texture pass the content remains `mean 060606ff`.
+- First 12 skips logged: draws 2, 6, 175, 200, 248, 274, 299, 347,
+  395, 420, 440, 448; all have `tex0 0` (program 7 is never textured
+  in this log), so only these no-texture draws are dropped.
+- Frames stay bright: fc7 `sum 1115047 max ffffffff clock ff000000`;
+  fc30 `sum 7163380`; fc34+ `sum 38312056 max fffcfbf9 clock
+  fff5f6f6`; last line `fc 46`.  No "destination is black" after the
+  clock pass turns the final frame black any more (the remaining dumps
+  are earlier/legitimate black destinations and do not blacken the
+  presented surface).
+- Boot args still carry the probe122 diagnostics (`sweetfb_stats=200
+  sweetfb_bar=1`), so the green bar remains.
+
+### Ramdisk restored
+
+- The verified original baked sweetgl `10AD...` is a padded Mach-O,
+  not the pre-sweetgl IM4P head, so `--restore` (which requires
+  `30 84 ... IM4P`) rejects it.  `10AD...` was written back with
+  `python tools/a10_install_sweetgl.py --dylib
+  work/a10-ramdisk-before-probe109-64m.bin`; readback sha256 matched
+  `10ADA8F9742922F36318D514CA1438DCA8D50AF0A323360C415C8130C8A5B401`.
+  Boot partition first 16887808 bytes remain probe122 `E4723CB7...`
+  (full-partition readback saved as
+  `work/boot-probe122-full-20261212.bin`); no other partition written.
+
+### Open
+
+- Lock-screen wallpaper is not drawn; PosterBoard runs (`exec
+  PosterBoard[126]`, no crash) and SpringBoard/backboardd stay alive.
+  The UI is still very slow (software compositor), so the swipe was
+  read as a long press and opened the wallpaper editor.  This is a
+  separate content/performance issue from the erased-frame bug fixed
+  here.
+- A clean boot without `sweetfb_bar`/`sweetfb_stats` has not been
+  rebuilt yet; probe122 boot may stay for continued diagnosis.
