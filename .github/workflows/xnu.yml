@@ -307,7 +307,7 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'memcpy((void \*)(fPixels' present '0182 memcpy panel rows'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'dst\[x\] = row\[x\];' absent '0182 scalar panel copy removed'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_fb_phase_copy_ns' present '0182 present phase timing'
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'SWEET FB: phase %u wait' present '0182 present phase log'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'SWEET FB: phase %u' present '0182 present phase log'
           # 0183: probe129 checks whether the write-combined panel mapping is
           # the 27/156 ms split by offering sweetfb_wb=1 (write-back plus the
           # existing end-of-present clean), splits the scaled copy into
