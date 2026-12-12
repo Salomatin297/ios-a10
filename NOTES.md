@@ -3599,3 +3599,23 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   and speed, pull `dist/logs/probe131`, then restore the ramdisk to
   `10ADA8F9...` (`--dylib work/a10-ramdisk-before-probe109-64m.bin`)
   and boot probe122 `E4723CB7...`.
+- CI result: sweetgl `49016543959` green (4m06s); xnu
+  `49018452186` green (10m29s, `A10 port markers OK`, 185 marker
+  checks).  Two earlier xnu runs only failed the marker step:
+  `49016529200` still expected the old `FlushPoC_DcacheRegion` and
+  `kIOMapWriteCombineCache` strings (replaced by 0185), and
+  `49017500767` failed the 0179 marker because the `*` in
+  `fHeight * fRowBytes` must stay escaped for grep BRE.  All marker
+  lines were replayed locally with `work/markercheck0185.py` (185/185)
+  before the green run.
+- Artifacts: kernel `4E0861E9...`, 16,761,856 B; padded dylib
+  `B83B23C0...`, 67,108,864 B (unpadded `CEDD8822...`, 20,452,032 B,
+  contains `diag-probe131-20261212`); boot `ECF63601...`,
+  16,889,856 B; ZIP `A9901786...`, 6,126,149 B; report
+  `work/probe131-final-artifacts.json`.
+- Dylib installed into the ramdisk first extent (readback
+  `B83B23C0...` matched) and `boot` flashed (`ECF63601...`); device
+  rebooted on probe131 for the icon/performance test.  Ramdisk
+  restore target remains `10ADA8F9...`
+  (`--dylib work/a10-ramdisk-before-probe109-64m.bin`), rollback boot
+  probe122 `E4723CB7...`.
