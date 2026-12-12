@@ -274,11 +274,11 @@ jobs:
           # 0175 and 0176 were once silently skipped: their context predated
           # 0172.  Check the final per-BO state so a skip can never pass again.
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'mali_bos_retain' present '0176 per-BO cache maintenance'
-          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'FlushPoC_DcacheRegion(va, (size_t)bo->size)' present '0176 per-BO dc civac'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'sweet_flush_dcache(va, (size_t)bo->size)' present '0176 per-BO dc civac (real loop since 0185)'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'FlushPoC_Dcache();' absent '0176 coarse full flush removed'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'SWEET_MALI_MAX_BOS 256u' present '0177 structureInput BO array'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'mali_submit_handles' present '0177 structureInput parser'
-          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(kIOMapWriteCombineCache)' present '0177 cached kernel map'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(cache)' present '0177 cached kernel map'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'sweet_mali_wait_idle' present '0177 queue wait wrapper'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_mali_wait_idle();' present '0177 present waits for GPU'
           need dxb/xnu/osfmk/arm64/sweet_early.c 'sweet_early_flush_px' present '0177 early framebuffer flush'
@@ -287,14 +287,14 @@ jobs:
           # queue, flush the presented surface, and expose tiling/stride.
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'fPendingSeq = sweet_mali_seq();' present '0178 swap captures frame sequence'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_mali_wait_seq(seq);' present '0178 present waits for its frame'
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion(sbase, (size_t)slen);' present '0178 surface flush before fit copy'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_flush_dcache(sbase, (size_t)slen);' present '0178 surface flush before fit copy (real loop since 0185)'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 's->elementWidth == 1 && s->elementHeight == 1' present '0178 tiled surfaces rejected'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'flush surface bo id %u' present '0178 surface BO diagnostic'
           # 0179: cache-line maintenance for every copy, using one
           # persistent map per BO.  The panel write must not stay in
           # write-combined/stale lines before the display scans it.
-          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight \* fRowBytes);' present '0179 panel flush after fit copy'
-          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(kIOMapWriteCombineCache);' present '0179 cached map for every BO'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_flush_dcache((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);' present '0179 panel flush after fit copy (real loop since 0185)'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(cache);' present '0179 cached map for every BO'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (bo->kernelMap != NULL) {' present '0179 flush prefers kernel map'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'buffer->getBytesNoCopy() != NULL' present '0179 buffer fallback is guarded'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (OSDynamicCast(IOBufferMemoryDescriptor, md) == NULL) {' absent '0179 no old buffer-type map gate'

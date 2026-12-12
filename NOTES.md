@@ -3556,3 +3556,46 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   icon `copy surf`/`late content` lines, `gather bench`, `unlock
   flush` and `reuse` against probe129; then restore the ramdisk to
   `10AD...` and boot probe122 `E4723CB7...`.
+
+### probe131: real cache maintenance, unified surface cache, bbox gate
+
+- Sources committed as `dfe5620` (`xnu: real cache maintenance and
+  gather experiments (probe131)`), patch
+  `xnu/patches/0185-a10-real-cache-maintenance.patch` (15,722 B, LF).
+  0185 applies cleanly on the post-0184 base (SHA-256 of the three
+  sources matched `work/probe130-stage` before the edits) and
+  reproduces the staged sources; generator
+  `tools/make_patch_0185.py`.
+- Root cause candidate confirmed in source: `FlushPoC_DcacheRegion`
+  compiles to `dsb sy; ret` on `APPLE_ARM64_ARCH_FAMILY`, so every
+  0181-0184 surface/BO/panel flush was a no-op for the non-coherent
+  Mali and panel.  probe131 adds `sweet_flush_dcache()` (real
+  `dc civac` loop with leading and trailing `dsb sy`) in
+  `SweetMali.cpp` and calls it from all three sources.
+- Kernel: IOSurfaces are imported with `kIOMapDefaultCache` (the same
+  attribute as their write-back kernel heap alias); `bo_make` maps its
+  kernel alias with the BO's import `cache` mode instead of forcing
+  write-combined, so no page has two conflicting cache attributes.
+  `sweet_gather_map=0/1/2` selects heap / copyback / default for the
+  gather source.  `sweet_gather_raw=1` copies the whole source row into
+  `fRawStage` with memcpy, then downscales in cache.  Unlock logs
+  `nz/nsamp/first` and the unlocking process name; surface create logs
+  offset and map cache; the gather bench logs map mode, VA and physical
+  address; surface BO flush logging cap raised 8 -> 24.
+- sweetgl: program-7 untextured draws are now gated by the
+  `vertex_position` bounding box (client-side arrays only; VBO/unknown
+  geometry fails open) covering the viewport, not by the scissor.
+  `prog7_position_bbox()` honours DrawElements indices; keep/skip lines
+  log bbox, scissor and viewport.  Marker `diag-probe131-20261212`.
+- Tests: `test_a10_patch0185.py`, `test_sweetgl_probe131.py`; full
+  suite 103 pass.  CI dispatched on `dfe5620`: sweetgl
+  `49016543959` (macos-15), xnu `49016529200`; 0185 markers added to
+  `xnu.yml`.
+- Pending: verify CI green, build with
+  `work/build_probe131.py` (cmdline
+  `work/probe131-payload-cmdline.txt` adds
+  `sweet_gather_map=2 sweet_gather_raw=1`, keeps `sweetfb_wb=1`, no
+  `SWEETGL_TRACE`), install the dylib, flash `boot` only, test icons
+  and speed, pull `dist/logs/probe131`, then restore the ramdisk to
+  `10ADA8F9...` (`--dylib work/a10-ramdisk-before-probe109-64m.bin`)
+  and boot probe122 `E4723CB7...`.
