@@ -62,6 +62,7 @@ __thread void *sgl_current;
 int sgl_check_errors;
 static int trace_left;          /* SWEETGL_TRACE=1: this many trace lines */
 static bool dump_shaders;       /* SWEETGL_TRACE=1: every shader source, no limit */
+static unsigned draw_ring_n;    /* defined with the draw ring below */
 
 #define TRACE(...) do { if (trace_left > 0) { trace_left--; sweet_drm_log("sweetgl: trace " __VA_ARGS__); } } while (0)
 
@@ -206,9 +207,15 @@ void
 sgl_DiscardFramebufferEXT(void *rctx, GLenum target, GLsizei n, const GLenum *attachments)
 {
 	SGL_CUR(rctx);
-	GLint fb = 0;
+	GLint fb = 0, vp[4] = {0};
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	glGetIntegerv(GL_VIEWPORT, vp);
 	WTRACE("DiscardFramebuffer fb %d n %d first %#x", fb, n, n > 0 ? attachments[0] : 0);
+	static int discard_logs;
+	if (trace_left > 0 && vp[2] >= 1000 && vp[3] >= 1000 && discard_logs++ < 200) {
+		TRACE("DiscardFramebuffer fb %d n %d first %#x vp %d,%d %dx%d", fb, n, n > 0 ? attachments[0] : 0, vp[0],
+		    vp[1], vp[2], vp[3]);
+	}
 	glInvalidateFramebuffer(target, n, attachments);
 }
 
@@ -1213,7 +1220,11 @@ fbfetch_bind(GLint prog, GLenum mode, GLsizei count)
 		TRACE("fbfetch draw %d of prog %d: fb %d texture %d %dx%d copy %u %d,%d %dx%d", traced[prog], prog, fb, att,
 		    w, h, copy, x, y, cw, ch);
 		trace_draw_state(prog, mode, count);
+		static unsigned bright_draw; /* draw count at the last pass with real content */
 		unsigned maxrgb = trace_region("before");
+		if (maxrgb >= 0x60) {
+			bright_draw = draw_ring_n;
+		}
 		if (copy != 0) {
 			/* what the shader will actually sample, next to the destination above */
 			size_t n = (size_t)cw * (size_t)ch;
@@ -1225,11 +1236,13 @@ fbfetch_bind(GLint prog, GLenum mode, GLsizei count)
 				free(px);
 			}
 		}
-		/* full-screen fbfetch pass over a black destination: which draws preceded it? */
+		/* full-screen fbfetch pass over a black destination after real content:
+		 * dump the draws that erased it (the early all-black frames are noise) */
 		static int dark_dumps;
-		if (dark_dumps < 4 && (size_t)cw * (size_t)ch > 1000000 && maxrgb < 8) {
+		if (bright_draw != 0 && dark_dumps < 8 && (size_t)cw * (size_t)ch > 1000000 && maxrgb < 8) {
 			dark_dumps++;
-			TRACE("  destination is black (max %02x), last draws:", maxrgb);
+			TRACE("  destination is black (max %02x) after bright at draw %u, now %u, last draws:", maxrgb,
+			    bright_draw, draw_ring_n);
 			sweetgl_draw_ring_dump();
 		}
 		fbfetch_pending = true;
@@ -1359,8 +1372,9 @@ static struct {
 	GLuint prog;
 	GLint fb;
 	GLuint tex0;
+	GLint scissor_on;
+	GLint scissor[4];
 } draw_ring[DRAW_RING];
-static unsigned draw_ring_n;
 
 static void
 draw_ring_add(GLenum mode, GLsizei count)
@@ -1374,6 +1388,8 @@ draw_ring_add(GLenum mode, GLsizei count)
 	d->prog = (GLuint)prog;
 	d->fb = fb;
 	d->tex0 = unit_2d[0];
+	d->scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_SCISSOR_BOX, d->scissor);
 }
 
 void
@@ -1383,8 +1399,9 @@ sweetgl_draw_ring_dump(void)
 	sweet_drm_log("sweetgl: draw ring: last %u of %u draws", n, draw_ring_n);
 	for (unsigned i = 0; i < n; i++) {
 		typeof(draw_ring[0]) *d = &draw_ring[(draw_ring_n - n + i) % DRAW_RING];
-		sweet_drm_log("sweetgl:   draw %u mode %#x count %d prog %u fb %d tex0 %u",
-		    draw_ring_n - n + i, d->mode, d->count, d->prog, d->fb, d->tex0);
+		sweet_drm_log("sweetgl:   draw %u mode %#x count %d prog %u fb %d tex0 %u scissor %d %d,%d %dx%d",
+		    draw_ring_n - n + i, d->mode, d->count, d->prog, d->fb, d->tex0, d->scissor_on,
+		    d->scissor[0], d->scissor[1], d->scissor[2], d->scissor[3]);
 	}
 }
 
@@ -1519,6 +1536,15 @@ sgl_Clear(void *rctx, GLbitfield mask)
 	glGetIntegerv(GL_SCISSOR_BOX, sc);
 	if ((mask & GL_COLOR_BUFFER_BIT) && trace_left > 0) {
 		draw_ring_add(0, -1);   /* a clear in the draw ring (count -1) */
+		/* main-surface clears are rare and can erase a composed frame: log them */
+		static int clear_logs;
+		GLint vp[4] = {0};
+		glGetIntegerv(GL_VIEWPORT, vp);
+		if (vp[2] >= 1000 && vp[3] >= 1000 && clear_logs++ < 400) {
+			TRACE("clear fb %d color %.3g,%.3g,%.3g,%.3g scissor %d %d,%d %dx%d vp %d,%d %dx%d", fb, cc[0], cc[1],
+			    cc[2], cc[3], glIsEnabled(GL_SCISSOR_TEST), sc[0], sc[1], sc[2], sc[3], vp[0], vp[1], vp[2],
+			    vp[3]);
+		}
 	}
 	WTRACE("Clear fb %d mask %#x color %.3g,%.3g,%.3g,%.3g scissor %d %d,%d %dx%d", fb, mask, cc[0], cc[1], cc[2], cc[3],
 	    glIsEnabled(GL_SCISSOR_TEST), sc[0], sc[1], sc[2], sc[3]);
@@ -2304,9 +2330,14 @@ sgl_hook_log(uint64_t id, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, ui
 		if (armed > 0) {
 			armed--;
 			uint64_t st = *(const uint64_t *)(uintptr_t)(x0 + 0x10);
-			sweet_drm_log("sweetgl:   %s shader %u blend %u from %#llx", sgl_hook_def[id].name,
-			    *(const uint8_t *)(uintptr_t)(st + 0x10), *(const uint8_t *)(uintptr_t)(st + 0x1b0),
-			    (unsigned long long)(lr - sgl_cache_slide));
+			GLint fbv = 0, sc[4] = {0}, vp[4] = {0};
+			glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbv);
+			glGetIntegerv(GL_SCISSOR_BOX, sc);
+			glGetIntegerv(GL_VIEWPORT, vp);
+			sweet_drm_log("sweetgl:   %s shader %u blend %u fb %d scissor %d %d,%d %dx%d vp %d,%d %dx%d from %#llx",
+			    sgl_hook_def[id].name, *(const uint8_t *)(uintptr_t)(st + 0x10),
+			    *(const uint8_t *)(uintptr_t)(st + 0x1b0), fbv, glIsEnabled(GL_SCISSOR_TEST), sc[0], sc[1], sc[2],
+			    sc[3], vp[0], vp[1], vp[2], vp[3], (unsigned long long)(lr - sgl_cache_slide));
 		}
 		return;
 	}
