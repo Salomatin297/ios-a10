@@ -3416,3 +3416,50 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   here.
 - A clean boot without `sweetfb_bar`/`sweetfb_stats` has not been
   rebuilt yet; probe122 boot may stay for continued diagnosis.
+
+## 2026-12-12: probe127 - PosterBoard injection loads sweetgl but no GL context
+
+### Build and test
+
+- Boot rebuilt from the same kernel/ADT: `work/probe127-payload-cmdline.txt`
+  (599 bytes) drops `sweetfb_bar`, `sweetfb_dump`, key/audio debug and
+  `-noprogress`, and adds
+  `;PosterBoard:CA_ENABLE_OGL=1,DYLD_INSERT_LIBRARIES=/usr/standalone/update/ramdisk/arm64SURamDisk.dmg`
+  to `sweetenv`.  Boot
+  `0CAA1C86C9F08032AD8549B253CB676C1B106757EA7BCA5078DE73599E398FA9`
+  (verified first 16887808 bytes after flash); probe126 dylib
+  `84BC3029...` reinstalled (readback matched).
+- User: clock is there, **no wallpaper**, and the swipe still opens the
+  wallpaper editor; the green bar is gone.
+
+### Log (`dist/logs/probe127/a10-sweetlog.txt`, 6996 lines)
+
+- `A10 ENV: PosterBoard += CA_ENABLE_OGL=1` and `+= DYLD_INSERT_LIBRARIES=...`
+  (line 1944), then `exec PosterBoard[126]` (1946).  The library
+  indeed initializes in PosterBoard: `SweetMali open`, `QuartzCore at
+  ... emit_filter matches`, all texture functions installed, `EAGL shim
+  installed` (1947-1958).
+- But PosterBoard never calls `sweetgl_init` from an EAGL context:
+  only one `sweetgl: screen ... diag-probe126` line exists (backboardd,
+  line 1099), and there is **no `SWEET SURF: PosterBoard`** entry.
+  PosterBoard creates no IOSurface and no GL drawable.
+- Conclusion: PosterBoard does not render the wallpaper through
+  EAGL/CA's GL renderer; the path needs Metal (the kernel publishes
+  `SWEET FB: empty IOAcceleratorES`), so `sweetenv` injection alone
+  cannot restore the wallpaper.  Further wallpaper work is a
+  Metal-over-GL task, not another dylib tweak.
+- Performance note: every presentation still costs a
+  `fit copy` of ~149-152 ms (`SWEET FB: ... copy avg 149503 us`).
+  The nearest-neighbour scaling loop writes the panel memory through
+  volatile stores (patch 0180), so the UI is ~6 fps and a slow swipe is
+  interpreted as a long press.  This is the next usability lever.
+
+### End state
+
+- Ramdisk first 64 MiB restored to `10ADA8F9...` (readback matched);
+  boot partition restored to probe122 `E4723CB7...` (first 16887808
+  bytes verified; full readback kept as
+  `work/boot-probe122-full-20261212.bin`, byte-identical after the
+  probe127 round trip).  Phone in TWRP.  No other partition written.
+- `dist/boot-a10-probe127.img` `0CAA1C86...` and
+  `dist/a10_probe127.zip` kept for reference.
