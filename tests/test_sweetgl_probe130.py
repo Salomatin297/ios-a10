@@ -41,9 +41,8 @@ class SweetglProbe130Tests(unittest.TestCase):
         self.assertIn("copy surf %u tex %u %zux%zu pitch %zu", EAGL)
         self.assertIn('strcmp(why, "refresh") != 0', EAGL)
 
-    def test_diag_marker_is_probe130(self):
-        self.assertIn("diag-probe130-20261212", SWEETGL)
-        self.assertNotIn("diag-probe126-20261212", SWEETGL)
+    def test_diag_marker_moved_to_probe131(self):
+        self.assertNotIn("diag-probe130-20261212", SWEETGL)
 
 
 if __name__ == "__main__":

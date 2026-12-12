@@ -339,6 +339,21 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'reuse %llu/%llu fc %u' present '0184 row reuse count'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'mali_flush_bos(bos, nbo, (req & 1) != 0);' present '0184 completion flush fragment only'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bool flush_surfaces' present '0184 surface flush gate'
+          # 0185: probe131 replaces the no-op FlushPoC_DcacheRegion with a real
+          # dc civac loop (this kernel's helper is a bare dsb), imports
+          # IOSurfaces with the same cache attribute as the kernel heap alias,
+          # adds sweet_gather_map/sweet_gather_raw gather experiments, scans
+          # surface content after the unlock flush and logs physical addresses.
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'sweet_flush_dcache' present '0185 real dcache flush helper'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'fTask, kIOMapDefaultCache, false);' present '0185 surface import cache mode'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bo->kernelMap = md->map(cache);' present '0185 BO kernel alias cache match'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'SWEET MALI: import surface id %u' present '0185 surface import diag'
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 'sweet_gather_map' present '0185 gather mapping experiment'
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 'SWEET SURF: unlock flush id %u %s len' present '0185 unlock content scan'
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 'off %u cache %u' present '0185 surface create cache diag'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_fb_gather_raw' present '0185 raw row gather'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'SWEET FB: gather raw id %u' present '0185 raw gather diag'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'phys 0x%llx' present '0185 bench physical address'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1

@@ -1480,6 +1480,70 @@ sweetgl_draw_ring_dump(void)
 }
 
 /*
+ * probe131: the draw's extent is in its vertex positions, not in the
+ * scissor.  CA leaves the scissor disabled for the icon masks and limits
+ * them to 150x150 through vertex_position; probe130's scissor gate skipped
+ * exactly those draws.  Return the bounding box of the bound client-side
+ * vertex_position array for count vertices.  Fails (returns false) for a
+ * VBO or a type we cannot read, and the caller then keeps the draw.
+ */
+static bool
+prog7_position_bbox(GLint prog, GLenum itype, const void *indices, GLint first,
+    GLsizei count, GLfloat bb[4])
+{
+	GLint loc = glGetAttribLocation(prog, "vertex_position");
+	if (loc < 0) {
+		return false;
+	}
+	GLint enabled = 0, size = 0, type = 0, stride = 0, buf = 0;
+	void *ptr = NULL;
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &type);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	glGetVertexAttribiv(loc, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+	glGetVertexAttribPointerv(loc, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	if (!enabled || size < 2 || type != GL_FLOAT || ptr == NULL || buf != 0 ||
+	    count <= 0) {
+		return false;
+	}
+	if (stride == 0) {
+		stride = size * (GLint)sizeof(GLfloat);
+	}
+	const uint8_t *base = (const uint8_t *)ptr;
+	bool have = false;
+	GLfloat minx = 0, miny = 0, maxx = 0, maxy = 0;
+	for (GLsizei i = 0; i < count; i++) {
+		GLint idx = first + i;
+		if (indices != NULL) {
+			idx = itype == GL_UNSIGNED_SHORT ?
+			    (GLint)((const GLushort *)indices)[i] :
+			    (GLint)((const GLubyte *)indices)[i];
+		}
+		const GLfloat *p = (const GLfloat *)(base + (size_t)idx * (size_t)stride);
+		GLfloat x = p[0], y = p[1];
+		if (!have) {
+			minx = maxx = x;
+			miny = maxy = y;
+			have = true;
+		} else {
+			if (x < minx) minx = x;
+			if (x > maxx) maxx = x;
+			if (y < miny) miny = y;
+			if (y > maxy) maxy = y;
+		}
+	}
+	if (!have) {
+		return false;
+	}
+	bb[0] = minx;
+	bb[1] = miny;
+	bb[2] = maxx;
+	bb[3] = maxy;
+	return true;
+}
+
+/*
  * probe126: program 7 is CA's no-OpenGL-shader path (fragment function
  * 0x42, one of the MISSING table entries we approximated with "s0").
  * When its sampler unit has no texture, "s0" reads an incomplete texture
@@ -1488,11 +1552,9 @@ sweetgl_draw_ring_dump(void)
  * clock pass is exactly that and erased the lock screen (probe125 draws
  * 160 -> 182 -> 183).
  *
- * probe130: CA's rounded-rect filter also issues program-7 untextured
- * draws with a 150x150 scissor (draws 241..247 in the probe129 log) that
- * paint the icon mask; skipping those erased the home-screen icons.  Only
- * skip when the scissor is off or covers the whole viewport, and check the
- * sampler's real texture binding instead of our cached bind state.
+ * probe131: keep every draw whose vertex bounding box does not cover the
+ * viewport (the 150x150 icon masks), and skip only true full-surface
+ * draws.  Check the sampler's real texture binding, not cached bind state.
  */
 static bool
 skip_untextured_prog7(GLenum mode, GLsizei count, GLenum itype, const void *indices, GLint first)
@@ -1531,25 +1593,42 @@ skip_untextured_prog7(GLenum mode, GLsizei count, GLenum itype, const void *indi
 	bool scissor_on = glIsEnabled(GL_SCISSOR_TEST);
 	glGetIntegerv(GL_VIEWPORT, vp);
 	glGetIntegerv(GL_SCISSOR_BOX, sc);
-	bool full = !scissor_on ||
-	    (sc[0] <= vp[0] && sc[1] <= vp[1] &&
-	    sc[0] + sc[2] >= vp[0] + vp[2] &&
-	    sc[1] + sc[3] >= vp[1] + vp[3]);
+	GLfloat bb[4] = { 0, 0, 0, 0 };
+	bool bbox_known = prog7_position_bbox(prog, itype, indices, first, count, bb);
+	/* CA's vertex_position is in surface pixels; allow 0.5 px rounding. */
+	const GLfloat eps = 0.5f;
+	bool full = bbox_known &&
+	    bb[0] <= (GLfloat)vp[0] + eps &&
+	    bb[1] <= (GLfloat)vp[1] + eps &&
+	    bb[2] >= (GLfloat)(vp[0] + vp[2]) - eps &&
+	    bb[3] >= (GLfloat)(vp[1] + vp[3]) - eps;
 	if (!full) {
 		static unsigned kept;
 		if (kept < 8) {
 			kept++;
-			sweet_drm_log("sweetgl: keep prog 7 untextured draw %u scissor %d %d,%d %dx%d "
-			    "vp %d,%d %dx%d", draw_ring_n - 1, scissor_on, sc[0], sc[1], sc[2], sc[3],
-			    vp[0], vp[1], vp[2], vp[3]);
+			if (bbox_known) {
+				sweet_drm_log("sweetgl: keep prog 7 untextured draw %u bbox %.1f,%.1f %.1fx%.1f "
+				    "scissor %d %d,%d %dx%d vp %d,%d %dx%d",
+				    draw_ring_n - 1, bb[0], bb[1], bb[2] - bb[0],
+				    bb[3] - bb[1], scissor_on, sc[0], sc[1], sc[2], sc[3],
+				    vp[0], vp[1], vp[2], vp[3]);
+			} else {
+				sweet_drm_log("sweetgl: keep prog 7 untextured draw %u bbox ? "
+				    "scissor %d %d,%d %dx%d vp %d,%d %dx%d",
+				    draw_ring_n - 1, scissor_on, sc[0], sc[1], sc[2], sc[3],
+				    vp[0], vp[1], vp[2], vp[3]);
+			}
 		}
 		return false;
 	}
 	static unsigned skipped;
 	if (skipped < 8) {
 		skipped++;
-		sweet_drm_log("sweetgl: skip prog 7 untextured full-surface draw %u scissor %d %d,%d %dx%d",
-		    draw_ring_n - 1, scissor_on, sc[0], sc[1], sc[2], sc[3]);
+		sweet_drm_log("sweetgl: skip prog 7 untextured full-surface draw %u "
+		    "bbox %.1f,%.1f %.1fx%.1f scissor %d %d,%d %dx%d vp %d,%d %dx%d",
+		    draw_ring_n - 1, bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1],
+		    scissor_on, sc[0], sc[1], sc[2], sc[3],
+		    vp[0], vp[1], vp[2], vp[3]);
 	}
 	static unsigned shown;
 	if (shown < 12 && trace_left > 0) {

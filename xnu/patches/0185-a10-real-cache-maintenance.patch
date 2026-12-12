@@ -1,0 +1,402 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ec031ac..674ddf5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -44,7 +44,9 @@ extern "C" void sweet_mali_wait_idle(void);
+ extern "C" uint64_t sweet_mali_seq(void);
+ extern "C" void sweet_mali_wait_seq(uint64_t seq);
+ /* osfmk/arm64 caches: clean+invalidate the CPU lines covering a range. */
+-extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
++/* probe131: real dc civac loop; the xnu helper is a no-op here. */
++extern "C" void sweet_flush_dcache(vm_offset_t, size_t);
++extern "C" uint64_t kvtophys(vm_offset_t);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -147,6 +149,9 @@ static uint64_t sweet_fb_phase_total_rows;
+ static uint32_t sweet_fb_phase_id;
+ static uint32_t sweet_fb_phase_logged;
+ static uint32_t sweet_fb_gather_bench_logged;
++/* probe131: copy the whole source row with memcpy, then downscale in cache. */
++static uint32_t sweet_fb_gather_raw;
++static uint32_t sweet_fb_gather_raw_logged;
+ #define SWEET_FB_PHASE_LOG 32
+ /* Size the framebuffer reports to userland; HID uses the same space. */
+ static uint32_t sweet_fb_logical_w;
+@@ -187,6 +192,7 @@ public:
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	uint32_t     *fRowStage;        /* cacheable row buffer for panel writes */
++	uint32_t     *fRawStage;        /* probe131: full source row for raw gather */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+ 	IOLock       *fLock;            /* swaps and client list */
+@@ -325,6 +331,23 @@ AppleCLCD::start(IOService *provider)
+ 	if (fRowStage == NULL) {
+ 		IOLog("SWEET FB: no row stage, scalar panel stores\n");
+ 	}
++	fRawStage = NULL;
++	{
++		int raw = 0, gmap = 0;
++		uint32_t cap = fLogicalW > fWidth ? fLogicalW : fWidth;
++
++		sweet_fb_gather_raw = PE_parse_boot_argn("sweet_gather_raw",
++		    &raw, sizeof(raw)) && raw != 0;
++		PE_parse_boot_argn("sweet_gather_map", &gmap, sizeof(gmap));
++		if (sweet_fb_gather_raw) {
++			fRawStage = (uint32_t *)IOMallocData((size_t)cap * 4);
++			if (fRawStage == NULL) {
++				IOLog("SWEET FB: no raw row stage, direct gather\n");
++			}
++		}
++		IOLog("SWEET FB: gather raw %u map %d stage %u px\n",
++		    sweet_fb_gather_raw, gmap, cap);
++	}
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -739,7 +762,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 				 * from that list is still read coherently.
+ 				 */
+ 				t_phase = mach_absolute_time();
+-				FlushPoC_DcacheRegion(sbase, (size_t)slen);
++				sweet_flush_dcache(sbase, (size_t)slen);
+ 				sweet_fb_phase_surf_ns += sweet_fb_ns_since(t_phase);
+ 				uint32_t q0 = 0, qm = 0, qe = 0;
+ 				memcpy(&q0, base + (uint64_t)sy * s->bytesPerRow +
+@@ -821,7 +844,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			uint32_t dw = s->width, dh = s->height, dbpr = s->bytesPerRow;
+ 			uint64_t dlen = s->memory ? (uint64_t)s->memory->getLength() : 0;
+ 			if (dlen != 0) {
+-				FlushPoC_DcacheRegion(s->kernelAddress(), (size_t)dlen);
++				sweet_flush_dcache(s->kernelAddress(), (size_t)dlen);
+ 			}
+ 			sweet_fb_dumped++;
+ 			sweet_fb_dump_surface(id, dbase, dw, dh, dbpr);
+@@ -899,6 +922,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 						bench_px = (uint32_t)sw;
+ 					}
+ 					uint64_t bench_ns = 0;
++					int gmap = 0;
++					uint64_t phys = 0;
++					PE_parse_boot_argn("sweet_gather_map", &gmap,
++					    sizeof(gmap));
++					if (src != 0) {
++						phys = kvtophys((vm_offset_t)src);
++					}
+ 					for (uint32_t r = 0; r < 8; r++) {
+ 						uint32_t row_i = sh > 1 ?
+ 						    (uint32_t)((uint64_t)r * (sh - 1) / 8) : 0;
+@@ -910,10 +940,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 						memcpy(stage, bp, (size_t)bench_px * 4);
+ 						bench_ns += sweet_fb_ns_since(t_bench);
+ 					}
+-					IOLog("SWEET FB: gather bench %u %dx%d bpr %u %u px x8 %llu ns (%llu ns/row, %llu ns/kpx)\n",
++					IOLog("SWEET FB: gather bench %u %dx%d bpr %u %u px x8 %llu ns (%llu ns/row, %llu ns/kpx) map %d va 0x%llx phys 0x%llx\n",
+ 					    id, sw, sh, s->bytesPerRow, bench_px, bench_ns,
+ 					    bench_ns / 8, bench_px != 0 ?
+-					    bench_ns * 1000 / ((uint64_t)bench_px * 8) : 0);
++					    bench_ns * 1000 / ((uint64_t)bench_px * 8) : 0,
++					    gmap, (unsigned long long)src,
++					    (unsigned long long)phys);
+ 				}
+ 				for (int32_t y = y0; y < y1; y++) {
+ 					int32_t v = sy + (int32_t)((int64_t)(y - pdy) * sh / ph);
+@@ -925,13 +957,48 @@ AppleCLCD::present(const uint8_t *rec)
+ 							uint64_t t_gather = mach_absolute_time();
+ 							int64_t acc = xacc;
+ 							uint32_t *sp = stage;
+-							for (int32_t x = x0; x < x1; x++) {
+-								if ((x & 15) == 0) {
+-									__builtin_prefetch(
+-									    row + sx + (int32_t)(acc >> 16) + 128);
++							uint32_t cap = fLogicalW > fWidth ?
++							    fLogicalW : fWidth;
++
++							if (sweet_fb_gather_raw && fRawStage != NULL &&
++							    sw > 0 && (uint32_t)sw <= cap) {
++								/*
++								 * probe131: read the full
++								 * source row sequentially with
++								 * memcpy, then downscale from
++								 * the line buffer in cache.  A
++								 * strided scalar gather from
++								 * uncached/foreign pages was
++								 * the 150 ms path.
++								 */
++								uint64_t t_raw = mach_absolute_time();
++								memcpy(fRawStage, row + sx,
++								    (size_t)sw * 4);
++								uint64_t raw_ns =
++								    sweet_fb_ns_since(t_raw);
++								uint64_t t_down = mach_absolute_time();
++								for (int32_t x = x0; x < x1; x++) {
++									*sp++ = fRawStage[
++									    (int32_t)(acc >> 16)];
++									acc += xstep;
++								}
++								uint64_t down_ns =
++								    sweet_fb_ns_since(t_down);
++								if (sweet_fb_gather_raw_logged < 8) {
++									sweet_fb_gather_raw_logged++;
++									IOLog("SWEET FB: gather raw id %u %dx%d sw %d raw %llu ns down %llu ns\n",
++									    id, sw, sh, sw,
++									    raw_ns, down_ns);
++								}
++							} else {
++								for (int32_t x = x0; x < x1; x++) {
++									if ((x & 15) == 0) {
++										__builtin_prefetch(
++										    row + sx + (int32_t)(acc >> 16) + 128);
++									}
++									*sp++ = row[sx + (int32_t)(acc >> 16)];
++									acc += xstep;
+ 								}
+-								*sp++ = row[sx + (int32_t)(acc >> 16)];
+-								acc += xstep;
+ 							}
+ 							gather_ns += sweet_fb_ns_since(t_gather);
+ 							last_v = v;
+@@ -1095,7 +1162,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	if (fPixels != 0) {
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+-		FlushPoC_DcacheRegion((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);
++		sweet_flush_dcache((vm_offset_t)fPixels, (size_t)fHeight * fRowBytes);
+ 	}
+ 	sweet_fb_phase_tail_ns += sweet_fb_ns_since(t_phase);
+ 	if (sweet_fb_phase_logged < SWEET_FB_PHASE_LOG) {
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index c3c35d3..ad7fd1b 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -57,7 +57,6 @@
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" uint64_t kvtophys(vm_offset_t va);
+ extern "C" vm_offset_t phystokv(uint64_t pa);
+-extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
+ extern "C" void sweet_mali_publish(IOService *provider);
+ extern "C" kern_return_t kernel_thread_start(void (*)(void *, int), void *,
+     thread_t *);
+@@ -209,12 +208,29 @@ static void
+ dc_civac(const void *p, size_t len)
+ {
+ 	uintptr_t a = (uintptr_t)p & ~(uintptr_t)63, end = (uintptr_t)p + len;
++	__asm__ volatile ("dsb sy" : : : "memory");
+ 	for (; a < end; a += 64) {
+ 		__asm__ volatile ("dc civac, %0" : : "r"(a) : "memory");
+ 	}
+ 	__asm__ volatile ("dsb sy" : : : "memory");
+ }
+ 
++/*
++ * probe131: FlushPoC_DcacheRegion() is compiled to a bare dsb on
++ * APPLE_ARM64_ARCH_FAMILY kernels ("fully coherent"), but this port talks to
++ * the Mali GPU and the panel directly, and the GPUs do not snoop the A10 CPU
++ * caches.  Every port flush therefore has to execute the real dc civac loop.
++ * SweetSurface.cpp and SweetFramebuffer.cpp call this instead.
++ */
++extern "C" void sweet_flush_dcache(vm_offset_t, size_t);
++extern "C" void
++sweet_flush_dcache(vm_offset_t va, size_t len)
++{
++	if (va != 0 && len != 0) {
++		dc_civac((const void *)va, len);
++	}
++}
++
+ class SweetMaliBO;
+ 
+ /* One job's BO handle array travels through structureInput, not scalars: an
+@@ -421,7 +437,7 @@ SweetMaliVM::tableAlloc(uint64_t *pa)
+ 		return NULL;
+ 	}
+ 	*pa = (uint64_t)kvtophys(page);
+-	FlushPoC_DcacheRegion(page, PAGE_SIZE);
++	sweet_flush_dcache(page, PAGE_SIZE);
+ 	tablesVA[ntables] = (uint64_t *)page;
+ 	tablesPA[ntables] = *pa;
+ 	ntables++;
+@@ -1213,14 +1229,14 @@ mali_flush_bos(SweetMaliBO **bos, uint32_t nbo, bool flush_surfaces)
+ 			g_flush_surface_bos++;
+ 		}
+ 		if (va != 0) {
+-			/* Kernel CPU VA, not bo->gpuVA; FlushPoC_DcacheRegion uses dc civac. */
+-			FlushPoC_DcacheRegion(va, (size_t)bo->size);
++			/* Kernel CPU VA, not bo->gpuVA; this is the real dc civac loop. */
++			sweet_flush_dcache(va, (size_t)bo->size);
+ 		}
+-		if (bo->surface != NULL && g_flush_surface_logged < 8) {
++		if (bo->surface != NULL && g_flush_surface_logged < 24) {
+ 			g_flush_surface_logged++;
+-			IOLog("SWEET MALI: flush surface bo id %u %llu bytes va 0x%llx\n",
++			IOLog("SWEET MALI: flush surface bo id %u %llu bytes va 0x%llx surfaces %d\n",
+ 			    bo->surface->id, (unsigned long long)bo->size,
+-			    (unsigned long long)va);
++			    (unsigned long long)va, flush_surfaces ? 1 : 0);
+ 		}
+ 	}
+ 	if (g_flush_job_logged < 8) {
+@@ -1322,7 +1338,13 @@ bo_make(SweetMaliVM *vm, IOMemoryDescriptor *md, uint64_t size, task_t task,
+ 	}
+ 	IOLockUnlock(g_lock);
+ 	if (ok) {
+-		bo->kernelMap = md->map(kIOMapWriteCombineCache);
++		/*
++		 * probe131: use the same cache attribute as the BO's user
++		 * mapping.  A write-combined alias of an IOSurface next to its
++		 * write-back kernel heap alias made this CPU fall back to
++		 * uncached accesses (the 150 ms gather).
++		 */
++		bo->kernelMap = md->map(cache);
+ 		if (bo->kernelMap == NULL) {
+ 			static unsigned logged;
+ 			if (logged++ < 10) {
+@@ -1613,10 +1635,24 @@ SweetMaliUserClient::externalMethod(uint32_t selector,
+ 			OSSafeReleaseNULL(s);
+ 			return kIOReturnNotFound;
+ 		}
++		/*
++		 * probe131: the IOSurface is already mapped write-back in the
++		 * kernel (its IOBufferMemoryDescriptor) and cacheable in its
++		 * owning task.  Import it with the same attribute: the former
++		 * write-combined alias made every CPU access to the surface
++		 * uncached.  The GPU sees the pages through its own MMU.
++		 */
+ 		SweetMaliBO *bo = bo_make(fVM, s->memory, s->memory->getLength(),
+-		    fTask, kIOMapWriteCombineCache, false);
++		    fTask, kIOMapDefaultCache, false);
+ 		if (bo != NULL) {
+ 			bo->surface = s;
++			static unsigned import_logged;
++			if (import_logged < 32) {
++				import_logged++;
++				IOLog("SWEET MALI: import surface id %u %ux%u %llu bytes\n",
++				    s->id, s->width, s->height,
++				    (unsigned long long)s->memory->getLength());
++			}
+ 		} else {
+ 			s->release();
+ 		}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index f15682e..7ae8186 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -44,8 +44,8 @@
+ 
+ /* A10: the Mali driver (iokit/Kernel/arm/SweetMali.cpp). */
+ extern "C" void sweet_mali_publish(IOService *provider);
+-/* Clean+invalidate to the point of coherency (osfmk/arm64). */
+-extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
++/* probe131: a real dc civac loop (the xnu helper is a no-op on this build). */
++extern "C" void sweet_flush_dcache(vm_offset_t, size_t);
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -96,16 +96,47 @@ SweetSurface::free()
+ 	OSObject::free();
+ }
+ 
++/*
++ * probe131: sweet_gather_map selects how the kernel reaches a buffer surface.
++ *   0 - the IOBufferMemoryDescriptor kernel heap alias (previous behaviour)
++ *   1 - an explicit kIOMapCopybackCache mapping
++ *   2 - an explicit kIOMapDefaultCache mapping (matches the user mapping)
++ * The write-combined mapping of the same pages was the suspected cause of the
++ * ~150 ms full-screen gather; the explicit mappings let one boot compare all
++ * three without changing the IOSurface user mapping.
++ */
++static int
++sweet_surface_gather_map(void)
++{
++	static int mode = -1;
++	if (mode < 0) {
++		int m = 0;
++		if (!PE_parse_boot_argn("sweet_gather_map", &m, sizeof(m)) ||
++		    m < 0 || m > 2) {
++			m = 0;
++		}
++		mode = m;
++	}
++	return mode;
++}
++
+ uintptr_t
+ SweetSurface::kernelAddress()
+ {
+ 	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+-	if (buffer != NULL) {
++	int gather_map = buffer != NULL ? sweet_surface_gather_map() : 0;
++
++	if (buffer != NULL && gather_map == 0) {
+ 		return (uintptr_t)buffer->getBytesNoCopy();
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(kIOMapWriteCombineCache);
++		IOOptionBits mode = kIOMapWriteCombineCache;
++		if (buffer != NULL) {
++			mode = gather_map == 2 ? kIOMapDefaultCache :
++			    kIOMapCopybackCache;
++		}
++		kernelMap = memory->map(mode);
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+@@ -741,9 +772,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		sweet_surface_creates_logged++;
+-		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
++		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u off %u cache %u keys %u -> 0x%x\n",
+ 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+-		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++		    s->bytesPerRow, s->planeCount, s->allocSize, s->offset,
++		    s->mapCache, props->getCount(), ret);
+ 	}
+ 	props->release();
+ 	if (ret != kIOReturnSuccess) {
+@@ -902,13 +934,39 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 		static uint32_t logged;
+ 		if (base != 0 && len != 0) {
+ 			uint64_t t0 = mach_absolute_time();
+-			__asm__ volatile ("dsb sy" ::: "memory");
+-			FlushPoC_DcacheRegion((vm_offset_t)base, len);
++			sweet_flush_dcache((vm_offset_t)base, len);
+ 			if (logged < 12 || (logged & 255) == 0) {
+ 				uint64_t ns = 0;
++				uint32_t nz = 0, nsamp = 0, first = 0;
++				char name[32] = "?";
++
++				/*
++				 * probe131: did the writer put anything into the
++				 * surface?  The icon surfaces are unlocked by
++				 * backboardd but copied empty; a non-zero nz
++				 * here means the content was dropped by cache
++				 * maintenance, zero means no writer at all.
++				 */
++				proc_selfname(name, sizeof(name));
++				if (len <= (1u << 20)) {
++					const uint32_t *p = (const uint32_t *)base;
++					uint32_t words = (uint32_t)(len / 4);
++					uint32_t step = words / 1024 + 1;
++					for (uint32_t i = 0; i < words; i += step) {
++						uint32_t v = p[i];
++						nsamp++;
++						if (v != 0) {
++							nz++;
++							if (first == 0) {
++								first = v;
++							}
++						}
++					}
++				}
+ 				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-				IOLog("SWEET SURF: unlock flush id %u len %llu %llu ns\n",
+-				    s->id, (unsigned long long)len, ns);
++				IOLog("SWEET SURF: unlock flush id %u %s len %llu %llu ns nz %u/%u first %08x\n",
++				    s->id, name, (unsigned long long)len, ns,
++				    nz, nsamp, first);
+ 			}
+ 			logged++;
+ 		}
