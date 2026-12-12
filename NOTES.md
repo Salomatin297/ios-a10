@@ -3025,18 +3025,84 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   compare, payload/ZIP checks, `check_adt` (`0x82000000+0x66F00000`,
   `cpus=2`), cmdline 600 bytes, and the LSE scan all pass.
 
+## 2026-12-12: probe120 result, fn 0x3d fix and probe121
+
+### Probe120 result
+
+- `dist/logs/probe120/a10-sweetlog.txt`: the comb and the half-screen
+  diagonal are already in the first frame, before program 23 exists:
+  `stats 2 1125x2436 nz 56028/56028 sum 15941476 max d0bfcf77` and
+  `SFD frame 1 surface 2`, panel rows show the 4/5-px runs
+  (`a0a0a05d` x4 / `d0bfce75` x4).
+- The diagonal is exactly the screen diagonal (slope 1125/2436): the
+  comb fills the lower-left triangle of a full-screen quad and the
+  upper-right triangle keeps the pre-pass image.
+- `fn 0x3d` is QuartzCore's noise filter.  Its template declares only
+  `noise_scale`, `sampler2D texture0` and `texcoordN` (no `s0`, no
+  `texcoord0_0`); the shim fallback `texture2D(texture0, texcoordN.xy)`
+  used the 32x32 noise texture as the base, which is the magnified comb.
+  The correct 0x2d noise shader reads its base (`s0`) and takes noise
+  from `texture1`.
+
+### Fix (commit 73821f8)
+
+- `sgl_texfns` 0x3d -> `gl_LastFragData[0]`; the existing
+  `fbfetch_rewrite` turns that into
+  `texture2D(sgl_fb, gl_FragCoord.xy * sgl_fb_scale)` and
+  `fbfetch_bind` supplies the destination texture + `1/w,1/h` after a
+  flush.
+- Added `trace_first_draw`: the first 48 draws with viewport width
+  >= 1000 log real mode/count/first/type/ebuffer, client indices,
+  cull/front-face, FBO attachment name/size, vertex_position /
+  vertex_texcoord0 / vertex_color and texmat0..2.  It should show why
+  only one triangle of the noise quad reaches the screen (count, vertex
+  data, or driver).
+- Binary check of the new unpadded dylib: `gl_LastFragData[0]` x2,
+  old fallback 0, `detail %d %s mode` x1, `diag-fbd-20261211` x1.
+
+### Build
+
+- Dispatch 48791211654 (default `macos-15-intel`) was cancelled after
+  the Tools step hung in `brew install` for 2 h.  Re-dispatched with
+  `-f runner=macos-15` (the label of every earlier green build):
+  run **48966112649 success**.
+- Padded `work/sweetgl-fix0x3d-48966112649/sweetgl.dylib` 67,108,864 B
+  SHA256 `8E996BA92E82BE72141AC06D09E5CE942E29F57F43C108A17BD2508244BE4DB9`;
+  unpadded 20,434,240 B
+  `F7ADE553972A08F8889008B1067DF4538E003B49E36A76025627542354E824C2`.
+
+### Disk cleanup 2026-12-12
+
+- Freed ~6.9 GB (free 1.06 -> 7.99 GB): old 120-280 MB
+  `work/ci*.log` dumps (~2.9 GB), 8 superseded `a10-catalog-*.bin`
+  snapshots (~1.0 GB; kept `-before-migration` and `-dev-now`), old
+  `sweetgl-*` builds, old probe boot images/zips, superseded `ci4*`
+  kernel artifacts/buildtrees, `probe114..119`, `kernel-0173/0174`,
+  `ap-extract/vendor.raw`, one duplicate `userdata-first64-current`
+  and `dist/archive`.
+- Kept: `a10-ramdisk-before-probe109-64m.bin` (`10AD...`),
+  `a10-ramdisk-orig-64m.bin`, `boot-stock.img`, probe119/120 images
+  and logs, current kernel `work/ci48679965178`, `probe119-buildtree`,
+  `dyld-cache-main.bin`.
+
 ### Active step
 
-- Device is in iOS with no ADB/fastboot (`adb devices` empty), so the
-  diagnostic dylib and probe120 are not installed yet.  Need TWRP:
+- The new dylib is **not installed yet**: ADB/fastboot lost the device
+  during this session (no `adb devices`, TWRP had been up at the
+  start).  Boot is still probe120 `9C7FB0C0...`; ramdisk first 64 MiB
+  still the old diagnostic dylib `319524D8...`.
+- With the phone in TWRP:
   1. `python tools/a10_install_sweetgl.py --dylib
-     work/sweetgl-diag-48772869635/sweetgl.dylib --flash
-     dist/boot-a10-probe120.img`; confirm both readbacks.
-  2. Boot iOS, let it render, pull the log with
-     `tools/a10_log_pull.py`; grep `diag-fbd-20261211`, `import surf`,
-     `mesa import`, `mesa create`, `FBD rt`, `SFD frame`.
-  3. If `FBD rt` is linear with row 4608 and the `SFD frame 0
-     surface 2` dump is clean, investigate the kernel fit copy/panel
-     path; if the FBD is not linear/4608 or the source dump is combed,
-     fix the Mesa/GPU layout and rebuild.
-- After testing restore ramdisk first 64 MiB to `10AD...`.
+     work/sweetgl-fix0x3d-48966112649/sweetgl.dylib`; readback must
+     match `8E996BA9...`.  No boot flash is needed (kernel/boot
+     unchanged).
+  2. `adb reboot`, observe the screen (comb should be gone; the
+     diagonal, if still present, is the missing-triangle bug and the
+     detail lines identify it).
+  3. TWRP: `python tools/a10_log_pull.py --out dist/logs/probe121`;
+     check `texture function 0x3d = gl_LastFragData[0]: installed`,
+     `detail ...` lines for programs 3/5/7/9, `fbfetch draw ... prog 9`
+     and the `SFD frame`.
+  4. Restore the ramdisk:
+     `python tools/a10_install_sweetgl.py --restore
+     work/a10-ramdisk-before-probe109-64m.bin` (`10AD...`).
