@@ -3166,3 +3166,63 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
 - probe122 boot `E4723CB7...` may stay for the retest (the green bar is
   useful); rebuild a clean boot without `sweetfb_bar` afterwards.
 - Restore ramdisk `10AD...` after testing.
+
+## 2026-12-12: probe123 - destination copy installed, still black; destination may be black already
+
+### Build and install
+
+- `fbfetch_bind` copies the framebuffer with `glCopyTexSubImage2D`
+  (scissor-limited, one texture per destination size, `FBFETCH_COPIES`
+  4) and binds the copy on unit 15; commits `7fed68e` + `b48e32a`.
+  CI `48970349048` (`macos-15`) success in ~2.5 min; padded dylib
+  `D9D67CFC2E81AE45318EE37FEE20AB5B760EC9E1204B7507574451632544F36E`
+  (unpadded `3264990B...`), installed into the ramdisk first 64 MiB with
+  a matching readback, rebooted on the probe122 boot `E4723CB7...`.
+
+### Result
+
+- The user reports the screen still goes black.  The copy path runs:
+  every fbfetch draw logs `copy 4` / `copy 13` with the scissor rect;
+  full-screen passes copy `0,0 1125x2436`, small ones `181,261
+  763x413`, `837,2136 150x150`, `896,32 192x64`, etc.
+- `dist/logs/probe123/a10-sweetlog.txt` (4983 lines): fc 4 `sum 913853`,
+  fc 5 `1127815`, fc 6 `1128343`, fc 7 `1101095`, then fc 8-13 all
+  `sum 54031 max ff020201` (identical to fc 0).
+- A **full-screen** copy did preserve a bright frame earlier: the
+  full-screen `prog 9` at line 4056 (copy `0,0 1125x2436`) is followed
+  by bright fc 6 (line 4063).  So the copy path itself can work.
+- The black frame comes after: full-screen `prog 21` (vcm) at 4096
+  (copy full-screen), small passes, full-screen `prog 9` at 4137
+  (copy full-screen), then black fc 8 at 4144.  The destination may
+  already be black at 4096, not the copy.
+- CA's pipeline includes a full-screen black clear: `prog 3` (shader 2
+  `gl_FragData[0] = color`, vertex color 0,0,0,1, blend off, mode
+  triangles count 6) seen at 3018 drawing into surface 2 while
+  sampling it.  Then an offscreen `1125x2436` texture (tex 6, fb 3) is
+  cleared and composed, and a composite (`prog 11`, `u0=6 into 5`)
+  draws it onto the surface.  If the composite into the surface is
+  skipped for the black frame, the vcm/noise filters legitimately read
+  black and the result is fc 0's pattern.
+- Small fbfetch passes do read real content: at 4077-4081 the
+  192x64 `prog 9` pass reads a bright destination (mean `142919ff`)
+  and keeps it (`15291aff`).
+
+### Diagnostics added (this build)
+
+- `trace_region` no longer skips regions >250,000 px: it now reads the
+  full scissor/viewport and prints mean + max RGB + thumbnail, so the
+  full-screen `before`/`after` means decide bright vs black.
+- `fbfetch_bind` trace also reads the copy texture back through a
+  scratch FBO (`copy` line) next to the destination `before` line.
+- fbfetch traces log the real `mode`/`count` instead of `0/0`.
+- When a full-screen fbfetch draw finds an almost black destination
+  (max RGB < 8), it dumps the last 256 draws (mode/count/prog/fb/tex0;
+  `glClear` recorded as count -1, mode 0) to see the clear/composite
+  order.
+
+### Next
+
+- Build, install and retest.  If `before` is bright and `copy` black,
+  switch the source to `glReadPixels` + `glTexSubImage2D`.  If `before`
+  is black, find the missing composite/clear in the draw-ring dump.
+- Restore ramdisk `10AD...` after testing.

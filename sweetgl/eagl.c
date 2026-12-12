@@ -809,8 +809,48 @@ trace_draw_state(GLint prog, GLenum mode, GLsizei count)
 	}
 }
 
-/* SWEETGL_TRACE: mean RGBA and a 24x4 luma thumbnail of the scissor box (or viewport) */
-static void
+/* SWEETGL_TRACE: mean RGBA, max RGB and a 24x4 luma thumbnail of a read-back block */
+static unsigned
+print_region(const char *when, GLint x, GLint y, GLsizei w, GLsizei h, const uint8_t *px)
+{
+	size_t n = (size_t)w * (size_t)h, stride = (size_t)w * 4;
+	uint64_t sum[4] = {0};
+	unsigned maxrgb = 0;
+	for (size_t i = 0; i < n; i++) {
+		const uint8_t *q = px + i * 4;
+		for (int c = 0; c < 4; c++) {
+			sum[c] += q[c];
+		}
+		unsigned m = q[0] > q[1] ? q[0] : q[1];
+		m = m > q[2] ? m : q[2];
+		maxrgb = m > maxrgb ? m : maxrgb;
+	}
+	char thumb[4 * 25 + 1];
+	for (int cy = 0; cy < 4; cy++) {
+		for (int cx = 0; cx < 24; cx++) {
+			size_t x0 = (size_t)w * cx / 24, x1 = (size_t)w * (cx + 1) / 24;
+			size_t y0 = (size_t)h * (3 - cy) / 4, y1 = (size_t)h * (4 - cy) / 4;
+			uint64_t a = 0, l = 0, cnt = 0;
+			for (size_t yy = y0; yy < y1; yy++) {
+				for (size_t xx = x0; xx < x1; xx++) {
+					const uint8_t *q = px + yy * stride + xx * 4;
+					a += q[3];
+					l += (q[0] * 54u + q[1] * 183u + q[2] * 19u) >> 8;
+					cnt++;
+				}
+			}
+			thumb[cy * 25 + cx] = cnt == 0 || a == 0 ? ' ' : (char)('0' + l * 9 / (cnt * 255));
+		}
+		thumb[cy * 25 + 24] = '/';
+	}
+	thumb[4 * 25 - 1] = 0;
+	TRACE("  %s %d,%d %dx%d mean %02x%02x%02x%02x max %02x |%s|", when, x, y, w, h, (unsigned)(sum[0] / n),
+	    (unsigned)(sum[1] / n), (unsigned)(sum[2] / n), (unsigned)(sum[3] / n), maxrgb, thumb);
+	return maxrgb;
+}
+
+/* SWEETGL_TRACE: mean/thumbnail of the scissor box (or viewport); returns max RGB (0: not read) */
+static unsigned
 trace_region(const char *when)
 {
 	GLint vp[4] = {0}, r[4];
@@ -824,42 +864,38 @@ trace_region(const char *when)
 		GLint y1 = sc[1] + sc[3] < vp[1] + vp[3] ? sc[1] + sc[3] : vp[1] + vp[3];
 		r[0] = x0, r[1] = y0, r[2] = x1 - x0, r[3] = y1 - y0;
 	}
-	if (r[2] <= 0 || r[3] <= 0 || (size_t)r[2] * (size_t)r[3] > 250000) {
+	if (r[2] <= 0 || r[3] <= 0) {
 		TRACE("  %s %d,%d %dx%d", when, r[0], r[1], r[2], r[3]);
-		return;
+		return 0;
 	}
-	size_t w = (size_t)r[2], h = (size_t)r[3];
-	uint8_t *px = malloc(w * h * 4);
+	uint8_t *px = malloc((size_t)r[2] * (size_t)r[3] * 4);
 	if (px == NULL) {
-		return;
+		TRACE("  %s %d,%d %dx%d (no memory)", when, r[0], r[1], r[2], r[3]);
+		return 0;
 	}
 	glReadPixels(r[0], r[1], r[2], r[3], GL_RGBA, GL_UNSIGNED_BYTE, px);
-	uint64_t sum[4] = {0};
-	for (size_t i = 0; i < w * h * 4; i++) {
-		sum[i % 4] += px[i];
-	}
-	char thumb[4 * 25 + 1];
-	for (int cy = 0; cy < 4; cy++) {
-		for (int cx = 0; cx < 24; cx++) {
-			size_t x0 = w * cx / 24, x1 = w * (cx + 1) / 24, y0 = h * (3 - cy) / 4, y1 = h * (4 - cy) / 4;
-			uint64_t a = 0, l = 0, cnt = 0;
-			for (size_t y = y0; y < y1; y++) {
-				for (size_t x = x0; x < x1; x++) {
-					const uint8_t *q = px + (y * w + x) * 4;
-					a += q[3];
-					l += (q[0] * 54u + q[1] * 183u + q[2] * 19u) >> 8;
-					cnt++;
-				}
-			}
-			thumb[cy * 25 + cx] = cnt == 0 || a == 0 ? ' ' : (char)('0' + l * 9 / (cnt * 255));
-		}
-		thumb[cy * 25 + 24] = '/';
-	}
-	thumb[4 * 25 - 1] = 0;
-	size_t n = w * h;
-	TRACE("  %s %d,%d %dx%d mean %02x%02x%02x%02x |%s|", when, r[0], r[1], r[2], r[3], (unsigned)(sum[0] / n),
-	    (unsigned)(sum[1] / n), (unsigned)(sum[2] / n), (unsigned)(sum[3] / n), thumb);
+	unsigned maxrgb = print_region(when, r[0], r[1], r[2], r[3], px);
 	free(px);
+	return maxrgb;
+}
+
+/* SWEETGL_TRACE: read an RGBA8 texture back through a scratch FBO */
+static bool
+read_texture_rgba(GLuint tex, GLint x, GLint y, GLsizei w, GLsizei h, uint8_t *px)
+{
+	GLint fb = 0;
+	GLuint tmp = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	glGenFramebuffers(1, &tmp);
+	glBindFramebuffer(GL_FRAMEBUFFER, tmp);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	if (ok) {
+		glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+	glDeleteFramebuffers(1, &tmp);
+	return ok;
 }
 
 /* after a new draw state (trace): what the viewport now holds */
@@ -936,7 +972,7 @@ trace_vertex_color(GLint prog, GLenum itype, const void *indices, GLint first)
 	}
 }
 
-static void trace_region(const char *when);
+static unsigned trace_region(const char *when);
 static void trace_draw_state(GLint prog, GLenum mode, GLsizei count);
 
 /* size of the texture attached to the current framebuffer, without leaving it bound */
@@ -1105,9 +1141,11 @@ fbfetch_copy_target(GLint w, GLint h, GLint x, GLint y, GLint cw, GLint ch)
 	return fbfetch_copies[i].tex;
 }
 
+void sweetgl_draw_ring_dump(void);
+
 /* before a draw of an fbfetch program: a copy of the framebuffer on FBFETCH_UNIT, flushed */
 static void
-fbfetch_bind(GLint prog)
+fbfetch_bind(GLint prog, GLenum mode, GLsizei count)
 {
 	GLint fb = 0, type = 0, att = 0, w = 0, h = 0, active = GL_TEXTURE0;
 	GLint x = 0, y = 0, cw = 0, ch = 0;
@@ -1174,8 +1212,26 @@ fbfetch_bind(GLint prog)
 		traced[prog]++;
 		TRACE("fbfetch draw %d of prog %d: fb %d texture %d %dx%d copy %u %d,%d %dx%d", traced[prog], prog, fb, att,
 		    w, h, copy, x, y, cw, ch);
-		trace_draw_state(prog, 0, 0);
-		trace_region("before");
+		trace_draw_state(prog, mode, count);
+		unsigned maxrgb = trace_region("before");
+		if (copy != 0) {
+			/* what the shader will actually sample, next to the destination above */
+			size_t n = (size_t)cw * (size_t)ch;
+			uint8_t *px = malloc(n * 4);
+			if (px != NULL) {
+				if (read_texture_rgba(copy, x, y, cw, ch, px)) {
+					print_region("copy", x, y, cw, ch, px);
+				}
+				free(px);
+			}
+		}
+		/* full-screen fbfetch pass over a black destination: which draws preceded it? */
+		static int dark_dumps;
+		if (dark_dumps < 4 && (size_t)cw * (size_t)ch > 1000000 && maxrgb < 8) {
+			dark_dumps++;
+			TRACE("  destination is black (max %02x), last draws:", maxrgb);
+			sweetgl_draw_ring_dump();
+		}
 		fbfetch_pending = true;
 	}
 }
@@ -1231,7 +1287,7 @@ draw_prep(GLenum mode, GLsizei count)
 	if (active >= 0) {
 		glActiveTexture(GL_TEXTURE0 + active);
 	}
-	fbfetch_bind(prog);
+	fbfetch_bind(prog, mode, count);
 	feedback_barrier(prog);
 	if (prog != 0 && window_draw()) {
 		trace_empty_samplers(prog);
@@ -1296,7 +1352,7 @@ sgl_PixelStorei(void *rctx, GLenum pname, GLint param)
  * The last draws, so a failed submit (sweet_drm_pan.c) can say what was in
  * flight: mode, vertex count, program, the bound framebuffer and texture 0.
  */
-#define DRAW_RING 32
+#define DRAW_RING 256
 static struct {
 	GLenum mode;
 	GLsizei count;
@@ -1461,6 +1517,9 @@ sgl_Clear(void *rctx, GLbitfield mask)
 	GLint sc[4] = {0};
 	glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
 	glGetIntegerv(GL_SCISSOR_BOX, sc);
+	if ((mask & GL_COLOR_BUFFER_BIT) && trace_left > 0) {
+		draw_ring_add(0, -1);   /* a clear in the draw ring (count -1) */
+	}
 	WTRACE("Clear fb %d mask %#x color %.3g,%.3g,%.3g,%.3g scissor %d %d,%d %dx%d", fb, mask, cc[0], cc[1], cc[2], cc[3],
 	    glIsEnabled(GL_SCISSOR_TEST), sc[0], sc[1], sc[2], sc[3]);
 	glClear(mask);
