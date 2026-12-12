@@ -3226,3 +3226,61 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   switch the source to `glReadPixels` + `glTexSubImage2D`.  If `before`
   is black, find the missing composite/clear in the draw-ring dump.
 - Restore ramdisk `10AD...` after testing.
+
+## 2026-12-12: probe124 - copy faithful, destination itself goes black
+
+### Build and install
+
+- sweetgl `9bb1069` (full-screen fbfetch `before`/`copy` means, 256-entry
+  draw ring, `glClear` as count -1); CI `48972643549` (`macos-15`)
+  success; padded dylib `2517B9D0...A8C7`, installed into the ramdisk
+  first 64 MiB (readback matched), boot probe122 `E4723CB7...`.
+- User reports "Чернеет как раньше" (same blackout as before).
+
+### Result (`dist/logs/probe124/a10-sweetlog.txt`, 5200 lines)
+
+- `before` and `copy` are identical in every traced pass (mean and max),
+  including the full-screen ones, e.g. line 3653/3654
+  `before 181,261 763x413 mean 060606ff max 1f` == `copy`.  The
+  `glCopyTexSubImage2D` mirror is faithful; it is not the bug.
+- The surface is already black before the full-screen noise pass:
+  `before 0,0 1125x2436 mean 000000ff max 00` at 3683, and `copy`
+  matches; after the pass `mean 000000ff max 02`.  fc 9 (swap 13)
+  presents `sum 54031 max ff020201`, identical to fc 0.
+- Full-screen fbfetch timeline: 3415 prog 9 bright (max c4) -> fc 5/6;
+  3478 prog 23 vcm black; 3510 prog 9 bright (max ff) -> fc 6; 3553
+  prog 23 black; 3583 prog 9 bright (max ff) -> fc 7/8; 3631 prog 23
+  black; 3650 prog 23 region `181,261 763x413` makes the region bright
+  (`before max 1f` -> `after mean 303030ff max e7`); 3680 prog 9
+  full-screen sees black; fc 9 black.
+- The bright region is erased between 3655 and 3680.  Candidates in
+  that window: tiny offscreen prog 39/27 passes into fb 5 (scissor
+  `-1,-1 7x8`), CA `bg`/`solid` L 50x50 at 3668-3670, `fill_round_rect`
+  shader 0 blend 46 at 3671, prog 43 icon pass at 3672 (`837,2136
+  150x150`), and `fill_color_rect` shader 0 blend 46 at 3679.  No
+  `FramebufferTexture2D`/`TexSubImage2D`/swap occurs in the window.
+- VCM passes over an all-black destination are no-ops (3478/3553/3631);
+  bright frames appear only when the region content exists before the
+  vcm (3650).  So the bug is whatever removes the composed content
+  between the vcm and the noise pass, not the vcm or the copy.
+- The 4-dump limit was exhausted at early frames (lines 1317, 1842,
+  1956, 2810), so there is no ring dump for the real transition; the
+  first dumps had only 4/37 draws when the screen was legitimately
+  black.
+
+### probe125 diagnostics (commit d434b9f, CI 48974369080)
+
+- Dark dumps are gated on real content: `bright_draw` records
+  `draw_ring_n` when a traced pass has `max RGB >= 0x60`; a full-screen
+  pass with `max < 8` then dumps the ring (up to 8 dumps) and prints
+  `destination is black ... after bright at draw N, now M`.
+- Ring entries now include the scissor enable flag and box, so the
+  erasing draw's coverage is visible without extra lines.
+- Main-surface color clears (`viewport >= 1000x1000`) are logged with
+  fb, clear color, scissor and viewport (400-line cap); the same for
+  `DiscardFramebufferEXT` (200-line cap).
+- `fill_round_rect`/`fill_color_rect` hook lines now include fb,
+  scissor and viewport at call time.
+- Next: install the CI dylib, reboot on probe122 boot, pull the log and
+  read the dump at the first black full-screen pass after a bright one.
+  Restore ramdisk `10AD...` after testing.
