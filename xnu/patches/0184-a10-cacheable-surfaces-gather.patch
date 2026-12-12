@@ -1,0 +1,290 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1b2121d..ec031ac 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -142,8 +142,11 @@ static uint64_t sweet_fb_phase_copy_ns;
+ static uint64_t sweet_fb_phase_gather_ns;
+ static uint64_t sweet_fb_phase_panel_ns;
+ static uint64_t sweet_fb_phase_tail_ns;
++static uint64_t sweet_fb_phase_reused_rows;
++static uint64_t sweet_fb_phase_total_rows;
+ static uint32_t sweet_fb_phase_id;
+ static uint32_t sweet_fb_phase_logged;
++static uint32_t sweet_fb_gather_bench_logged;
+ #define SWEET_FB_PHASE_LOG 32
+ /* Size the framebuffer reports to userland; HID uses the same space. */
+ static uint32_t sweet_fb_logical_w;
+@@ -877,42 +880,90 @@ AppleCLCD::present(const uint8_t *rec)
+ 				uint32_t *stage = fRowStage;
+ 				uint64_t gather_ns = 0;
+ 				uint64_t panel_ns = 0;
++				uint32_t reused_rows = 0;
++				uint32_t total_rows = 0;
++				int32_t last_v = -1;
++
++				if (stage != NULL && sweet_fb_gather_bench_logged < 6) {
++					/*
++					 * probe130: one-shot read benchmark
++					 * through the cacheable kernel alias.
++					 * 0181's write-combined user mapping of
++					 * the same pages is the prime suspect
++					 * for the ~140 ns gathered pixel.
++					 */
++					sweet_fb_gather_bench_logged++;
++					uint32_t bench_px = pw < (int32_t)fWidth ?
++					    (uint32_t)pw : fWidth;
++					if (bench_px > (uint32_t)sw) {
++						bench_px = (uint32_t)sw;
++					}
++					uint64_t bench_ns = 0;
++					for (uint32_t r = 0; r < 8; r++) {
++						uint32_t row_i = sh > 1 ?
++						    (uint32_t)((uint64_t)r * (sh - 1) / 8) : 0;
++						const uint8_t *bp = (const uint8_t *)src +
++						    s->offset +
++						    (uint64_t)(sy + (int32_t)row_i) * s->bytesPerRow +
++						    (uint64_t)sx * 4;
++						uint64_t t_bench = mach_absolute_time();
++						memcpy(stage, bp, (size_t)bench_px * 4);
++						bench_ns += sweet_fb_ns_since(t_bench);
++					}
++					IOLog("SWEET FB: gather bench %u %dx%d bpr %u %u px x8 %llu ns (%llu ns/row, %llu ns/kpx)\n",
++					    id, sw, sh, s->bytesPerRow, bench_px, bench_ns,
++					    bench_ns / 8, bench_px != 0 ?
++					    bench_ns * 1000 / ((uint64_t)bench_px * 8) : 0);
++				}
+ 				for (int32_t y = y0; y < y1; y++) {
+ 					int32_t v = sy + (int32_t)((int64_t)(y - pdy) * sh / ph);
+ 					const uint32_t *row = (const uint32_t *)(src + s->offset +
+ 					    (uint64_t)v * s->bytesPerRow);
+-					uint64_t t_gather = mach_absolute_time();
+-					int64_t acc = xacc;
++					total_rows++;
+ 					if (stage != NULL) {
+-						uint32_t *sp = stage;
+-						for (int32_t x = x0; x < x1; x++) {
+-							if ((x & 15) == 0) {
+-								__builtin_prefetch(
+-								    row + sx + (int32_t)(acc >> 16) + 128);
++						if (v != last_v) {
++							uint64_t t_gather = mach_absolute_time();
++							int64_t acc = xacc;
++							uint32_t *sp = stage;
++							for (int32_t x = x0; x < x1; x++) {
++								if ((x & 15) == 0) {
++									__builtin_prefetch(
++									    row + sx + (int32_t)(acc >> 16) + 128);
++								}
++								*sp++ = row[sx + (int32_t)(acc >> 16)];
++								acc += xstep;
+ 							}
+-							*sp++ = row[sx + (int32_t)(acc >> 16)];
+-							acc += xstep;
++							gather_ns += sweet_fb_ns_since(t_gather);
++							last_v = v;
++						} else {
++							/* Nearest-neighbour scaling
++							 * reuses each source row
++							 * several times. */
++							reused_rows++;
+ 						}
+-						gather_ns += sweet_fb_ns_since(t_gather);
+-						t_gather = mach_absolute_time();
++						uint64_t t_panel = mach_absolute_time();
+ 						memcpy((void *)(fPixels +
+ 						    (uint64_t)y * fRowBytes +
+ 						    (uint64_t)x0 * 4), stage,
+ 						    (size_t)(x1 - x0) * 4);
+-						panel_ns += sweet_fb_ns_since(t_gather);
++						panel_ns += sweet_fb_ns_since(t_panel);
+ 					} else {
++						uint64_t t_direct = mach_absolute_time();
++						int64_t acc = xacc;
+ 						volatile uint32_t *dst = (volatile uint32_t *)
+ 						    (fPixels + (uint64_t)y * fRowBytes);
+ 						for (int32_t x = x0; x < x1; x++) {
+ 							dst[x] = row[sx + (int32_t)(acc >> 16)];
+ 							acc += xstep;
+ 						}
+-						panel_ns += sweet_fb_ns_since(t_gather);
++						panel_ns += sweet_fb_ns_since(t_direct);
+ 					}
+ 				}
+ 				sweet_fb_phase_id = id;
+ 				sweet_fb_phase_gather_ns += gather_ns;
+ 				sweet_fb_phase_panel_ns += panel_ns;
++				sweet_fb_phase_reused_rows += reused_rows;
++				sweet_fb_phase_total_rows += total_rows;
+ 				sweet_fb_phase_copy_ns += gather_ns + panel_ns;
+ 
+ 				if (sweet_fb_fit_logged < 8) {
+@@ -1049,12 +1100,15 @@ AppleCLCD::present(const uint8_t *rec)
+ 	sweet_fb_phase_tail_ns += sweet_fb_ns_since(t_phase);
+ 	if (sweet_fb_phase_logged < SWEET_FB_PHASE_LOG) {
+ 		sweet_fb_phase_logged++;
+-		IOLog("SWEET FB: phase %u id %u wait %llu us surf %llu us stats %llu us copy %llu us gather %llu us panel %llu us tail %llu us fc %u\n",
++		IOLog("SWEET FB: phase %u id %u wait %llu us surf %llu us stats %llu us copy %llu us gather %llu us panel %llu us tail %llu us reuse %llu/%llu fc %u\n",
+ 		    sweet_fb_phase_logged, sweet_fb_phase_id,
+ 		    sweet_fb_phase_wait_ns / 1000, sweet_fb_phase_surf_ns / 1000,
+ 		    sweet_fb_phase_stats_ns / 1000, sweet_fb_phase_copy_ns / 1000,
+ 		    sweet_fb_phase_gather_ns / 1000, sweet_fb_phase_panel_ns / 1000,
+-		    sweet_fb_phase_tail_ns / 1000, sweet_fb_fit_copies);
++		    sweet_fb_phase_tail_ns / 1000,
++		    (unsigned long long)sweet_fb_phase_reused_rows,
++		    (unsigned long long)sweet_fb_phase_total_rows,
++		    sweet_fb_fit_copies);
+ 		sweet_fb_phase_wait_ns = 0;
+ 		sweet_fb_phase_surf_ns = 0;
+ 		sweet_fb_phase_stats_ns = 0;
+@@ -1062,6 +1116,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 		sweet_fb_phase_gather_ns = 0;
+ 		sweet_fb_phase_panel_ns = 0;
+ 		sweet_fb_phase_tail_ns = 0;
++		sweet_fb_phase_reused_rows = 0;
++		sweet_fb_phase_total_rows = 0;
+ 		sweet_fb_phase_id = 0;
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 1def1cc..c3c35d3 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -223,7 +223,7 @@ class SweetMaliBO;
+ #define SWEET_MALI_MAX_BOS 256u
+ 
+ /* Clean + invalidate CPU caches for the rendered BOs in one submitted job. */
+-static void mali_flush_bos(SweetMaliBO **bos, uint32_t nbo);
++static void mali_flush_bos(SweetMaliBO **bos, uint32_t nbo, bool flush_surfaces);
+ static void mali_release_bos(SweetMaliBO **bos, uint32_t nbo);
+ 
+ /* ---- GPU power, clock, reset (probe77/probe81) --------------------------- */
+@@ -851,7 +851,7 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT), g_shader);
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT) + 4, 0);
+ 	wr(g_gpu, JS(js, JS_CONFIG_NEXT), JS_CONFIG_VAL | (uint32_t)as);
+-	mali_flush_bos(bos, nbo);              /* immediately before JS_COMMAND_NEXT */
++	mali_flush_bos(bos, nbo, true);        /* immediately before JS_COMMAND_NEXT */
+ 	wr(g_gpu, JS(js, JS_COMMAND_NEXT), 1); /* JS_COMMAND_NEXT */
+ 	vm->inJob = true;
+ 
+@@ -883,7 +883,8 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
+ 	g_jobs++;
+ 	if ((raw & done) && !(raw & err) && !mmu) {
+ 		wr(g_gpu, JOB_INT_CLEAR, done);
+-		mali_flush_bos(bos, nbo);       /* immediately after completion */
++		/* Only fragment jobs render into surfaces the CPU reads. */
++		mali_flush_bos(bos, nbo, (req & 1) != 0);
+ 		if (status_out) {
+ 			*status_out = 1;
+ 		}
+@@ -1174,7 +1175,7 @@ SweetMaliBO::free()
+ }
+ 
+ static void
+-mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
++mali_flush_bos(SweetMaliBO **bos, uint32_t nbo, bool flush_surfaces)
+ {
+ 	uint32_t surfaces = 0;
+ 
+@@ -1200,6 +1201,15 @@ mali_flush_bos(SweetMaliBO **bos, uint32_t nbo)
+ 
+ 		if (bo->surface != NULL) {
+ 			surfaces++;
++			/*
++			 * probe130: a vertex/tiler job cannot write a surface
++			 * the CPU later reads; only fragment jobs render into
++			 * them.  The completion flush of the 11 MB display
++			 * surface was ~74 dc civac passes per second.
++			 */
++			if (!flush_surfaces) {
++				continue;
++			}
+ 			g_flush_surface_bos++;
+ 		}
+ 		if (va != 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 75b2be0..f15682e 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -38,10 +38,14 @@
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
+ #include <sys/proc.h>
+ 
+ /* A10: the Mali driver (iokit/Kernel/arm/SweetMali.cpp). */
+ extern "C" void sweet_mali_publish(IOService *provider);
++/* Clean+invalidate to the point of coherency (osfmk/arm64). */
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -113,6 +117,21 @@ sweet_surface_seed(SweetSurface *s)
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++/*
++ * probe130: map buffer surfaces into their writers' tasks cacheable by
++ * default.  0181 made that mapping write-combined, but the kernel address of
++ * the same pages is the cacheable IOBufferMemoryDescriptor alias; two
++ * mappings of one page with different cache attributes make this CPU fall
++ * back to uncached accesses, which is what probe129 measured as ~140 ns per
++ * gathered pixel.  sweet_user_wc=1 restores the 0181 mapping for comparison.
++ */
++static bool
++sweet_surface_user_wc(void)
++{
++	int wc = 0;
++	return PE_parse_boot_argn("sweet_user_wc", &wc, sizeof(wc)) && wc != 0;
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+@@ -711,7 +730,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		} else {
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
+ 			s->memory = mem;
+-			s->mapCache = kIOMapWriteCombineCache;
++			s->mapCache = sweet_surface_user_wc() ?
++			    kIOMapWriteCombineCache : kIOMapDefaultCache;
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
+ 			}
+@@ -868,8 +888,32 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
+-	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+-	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
++	bool wrote = !((uintptr_t)options & kIOSurfaceLockReadOnly);
++	if (wrote && s->memory != NULL) {
++		/*
++		 * probe130: the caller wrote the surface through its user
++		 * mapping.  Clean those lines to the point of coherency before
++		 * the seed tells every other mapping (the kernel copy path and
++		 * the GPU) that the contents changed.  The panel/gather path
++		 * reads the cacheable kernel alias.
++		 */
++		uintptr_t base = s->kernelAddress();
++		size_t len = (size_t)s->memory->getLength();
++		static uint32_t logged;
++		if (base != 0 && len != 0) {
++			uint64_t t0 = mach_absolute_time();
++			__asm__ volatile ("dsb sy" ::: "memory");
++			FlushPoC_DcacheRegion((vm_offset_t)base, len);
++			if (logged < 12 || (logged & 255) == 0) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++				IOLog("SWEET SURF: unlock flush id %u len %llu %llu ns\n",
++				    s->id, (unsigned long long)len, ns);
++			}
++			logged++;
++		}
++	}
++	IOReturn ret = sweet_surface_seed_out(s, seedOut, wrote);
+ 	s->release();
+ 	return ret;
+ }

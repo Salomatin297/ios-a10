@@ -603,6 +603,9 @@ struct copied {
 	IOSurfaceRef surface;
 	uint32_t seed;
 	GLenum format, type;
+	uint32_t empty;         /* every sampled word was zero at the last copy */
+	uint32_t empty_tries;   /* forced refreshes since the seed last moved */
+	uint64_t empty_ms;      /* CLOCK_MONOTONIC ms of the last forced refresh */
 };
 static struct copied copies[TEXSZ_MAX];
 /* texture swizzle of the bound texture: identity, or A,B,G,R bytes read as RGBA */
@@ -610,6 +613,44 @@ static uint8_t tex_argb[TEXSZ_MAX];
 static bool copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w, size_t h,
     size_t pitch, const char *why);
 static void set_swizzle(GLenum target, bool argb);
+
+#define EMPTY_REFRESH_MS 250
+#define EMPTY_REFRESH_MAX 24
+
+static uint64_t
+sweetgl_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/*
+ * probe130: icon surfaces are copied once while backboardd has not written
+ * their contents yet, and their seed never moves afterwards, so
+ * copy_refresh never re-reads them.  Sample the surface; while every
+ * sampled word is zero, re-copy it periodically (capped) until content
+ * appears.
+ */
+static bool
+surface_is_empty(const uint8_t *base, size_t pitch, size_t h)
+{
+	if (base == NULL || pitch < 4 || h == 0) {
+		return true;
+	}
+	size_t words = pitch * h / 4;
+	if (words == 0) {
+		return true;
+	}
+	const uint32_t *p = (const uint32_t *)base;
+	size_t step = words / 4096 + 1;
+	for (size_t i = 0; i < words; i += step) {
+		if (p[i] != 0) {
+			return false;
+		}
+	}
+	return true;
+}
 
 static void
 copy_forget(GLuint tex)
@@ -625,16 +666,49 @@ copy_refresh(int u, int *active)
 {
 	GLuint tex = unit_held[u];
 	struct copied *c = tex < TEXSZ_MAX ? &copies[tex] : NULL;
-	if (c == NULL || c->surface == NULL || IOSurfaceGetSeed(c->surface) == c->seed) {
+	if (c == NULL || c->surface == NULL) {
 		return;
+	}
+	uint32_t seed = IOSurfaceGetSeed(c->surface);
+	bool periodic = false;
+	if (seed == c->seed) {
+		if (!c->empty || c->empty_tries >= EMPTY_REFRESH_MAX) {
+			return;
+		}
+		uint64_t now = sweetgl_now_ms();
+		if (c->empty_ms != 0 && now - c->empty_ms < EMPTY_REFRESH_MS) {
+			return;
+		}
+		c->empty_ms = now;
+		periodic = true;
+	} else {
+		c->empty_tries = 0;
+		c->empty_ms = 0;
 	}
 	if (*active < 0) {
 		*active = active_unit();
 	}
 	glActiveTexture(GL_TEXTURE0 + u);
 	IOSurfaceRef s = c->surface;
-	copy_surface(s, GL_TEXTURE_2D, c->format, c->type, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
-	    IOSurfaceGetBytesPerRow(s), "refresh");
+	bool was_empty = c->empty != 0;
+	uint32_t tried = periodic ? ++c->empty_tries : 0;
+	bool ok = copy_surface(s, GL_TEXTURE_2D, c->format, c->type, IOSurfaceGetWidth(s),
+	    IOSurfaceGetHeight(s), IOSurfaceGetBytesPerRow(s), "refresh");
+	if (periodic && ok && was_empty && !c->empty) {
+		static unsigned late_logged;
+		if (late_logged++ < 24) {
+			sweet_drm_log("sweetgl: late content surf %u tex %u %zux%zu after %u empty refresh%s "
+			    "(seed %u)", IOSurfaceGetID(s), tex, IOSurfaceGetWidth(s),
+			    IOSurfaceGetHeight(s), tried, tried == 1 ? "" : "es", seed);
+		}
+	} else if (periodic && ok && c->empty && tried <= 3) {
+		static unsigned still_logged;
+		if (still_logged++ < 12) {
+			sweet_drm_log("sweetgl: empty refresh surf %u tex %u %zux%zu try %u (seed %u)",
+			    IOSurfaceGetID(s), tex, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
+			    tried, seed);
+		}
+	}
 }
 
 /*
@@ -1412,16 +1486,70 @@ sweetgl_draw_ring_dump(void)
  * and writes opaque black; CA's other ports leave such whole-surface
  * no-texture draws drawing nothing.  The extra program-7 draw after the
  * clock pass is exactly that and erased the lock screen (probe125 draws
- * 160 -> 182 -> 183).  Skip it and log the first few skips with the
- * destination and vertex data, so the log shows the content was there.
+ * 160 -> 182 -> 183).
+ *
+ * probe130: CA's rounded-rect filter also issues program-7 untextured
+ * draws with a 150x150 scissor (draws 241..247 in the probe129 log) that
+ * paint the icon mask; skipping those erased the home-screen icons.  Only
+ * skip when the scissor is off or covers the whole viewport, and check the
+ * sampler's real texture binding instead of our cached bind state.
  */
 static bool
 skip_untextured_prog7(GLenum mode, GLsizei count, GLenum itype, const void *indices, GLint first)
 {
 	GLint prog = 0;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
-	if (prog != 7 || unit_2d[0] != 0) {
+	if (prog != 7) {
 		return false;
+	}
+	/* Sampler unit of program 7's first 2D sampler (CA calls it s0). */
+	static GLint prog7_unit = -1;
+	if (prog7_unit < 0) {
+		GLint n = 0;
+		prog7_unit = 0;
+		glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &n);
+		for (GLint i = 0; i < n; i++) {
+			char name[64];
+			GLint size = 0;
+			GLenum type = 0;
+			glGetActiveUniform(prog, i, sizeof(name), NULL, &size, &type, name);
+			if (type == GL_SAMPLER_2D) {
+				glGetUniformiv(prog, glGetUniformLocation(prog, name), &prog7_unit);
+				break;
+			}
+		}
+	}
+	GLint active = GL_TEXTURE0, tex = 0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glActiveTexture(GL_TEXTURE0 + prog7_unit);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+	glActiveTexture(active);
+	if (tex != 0) {
+		return false;
+	}
+	GLint vp[4] = { 0, 0, 0, 0 }, sc[4] = { 0, 0, 0, 0 };
+	bool scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_VIEWPORT, vp);
+	glGetIntegerv(GL_SCISSOR_BOX, sc);
+	bool full = !scissor_on ||
+	    (sc[0] <= vp[0] && sc[1] <= vp[1] &&
+	    sc[0] + sc[2] >= vp[0] + vp[2] &&
+	    sc[1] + sc[3] >= vp[1] + vp[3]);
+	if (!full) {
+		static unsigned kept;
+		if (kept < 8) {
+			kept++;
+			sweet_drm_log("sweetgl: keep prog 7 untextured draw %u scissor %d %d,%d %dx%d "
+			    "vp %d,%d %dx%d", draw_ring_n - 1, scissor_on, sc[0], sc[1], sc[2], sc[3],
+			    vp[0], vp[1], vp[2], vp[3]);
+		}
+		return false;
+	}
+	static unsigned skipped;
+	if (skipped < 8) {
+		skipped++;
+		sweet_drm_log("sweetgl: skip prog 7 untextured full-surface draw %u scissor %d %d,%d %dx%d",
+		    draw_ring_n - 1, scissor_on, sc[0], sc[1], sc[2], sc[3]);
 	}
 	static unsigned shown;
 	if (shown < 12 && trace_left > 0) {
@@ -1938,16 +2066,31 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
 	tex_size_bound(target, 0, (GLsizei)w, (GLsizei)h);
 	GLuint tex = unit_held[active_unit()];
+	bool empty = surface_is_empty((const uint8_t *)base, pitch, h);
 	if (tex < TEXSZ_MAX) {
 		struct copied *c = &copies[tex];
 		if (c->surface != s) {
 			CFRetain(s);
 			copy_forget(tex);
 			c->surface = s;
+			c->empty_tries = 0;
+			c->empty_ms = 0;
 		}
 		c->seed = seed;
 		c->format = format;
 		c->type = type;
+		c->empty = empty ? 1 : 0;
+	}
+	/*
+	 * probe130: the first copy of every surface is logged without
+	 * SWEETGL_TRACE, so icons that are copied empty are visible in the
+	 * boot log.
+	 */
+	static unsigned copy_logged;
+	if (why != NULL && strcmp(why, "refresh") != 0 && copy_logged < 32) {
+		copy_logged++;
+		sweet_drm_log("sweetgl: copy surf %u tex %u %zux%zu pitch %zu fmt %#x/%#x seed %u empty %d (%s)",
+		    IOSurfaceGetID(s), tex, w, h, pitch, format, type, seed, empty, why);
 	}
 	size_t lit = 0, any = 0;
 	const uint8_t *b8 = base, *mid = b8 + (h / 2) * pitch;

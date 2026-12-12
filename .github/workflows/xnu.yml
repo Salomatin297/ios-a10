@@ -322,14 +322,23 @@ jobs:
           need dxb/xnu/bsd/dev/a10_touch.c 'backlog %d events, ' present '0183 touch backlog log'
           need dxb/xnu/bsd/dev/a10_touch.c 'event queue overflow' absent '0183 destructive overflow clear removed'
           # 0181: flush through the descriptor's cached kernel pointer first;
-          # the per-BO map is only a fallback.  Imported IOSurfaces are
-          # mapped write-combined so CPU/GPU traffic does not use the
-          # default cache policy.
+          # the per-BO map is only a fallback.
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'if (buffer != NULL && buffer->getBytesNoCopy() != NULL) {' present '0181 cached buffer pointer preferred'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp '} else if (bo->kernelMap != NULL) {' present '0181 kernel map is fallback'
           need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'va = (vm_offset_t)buffer->getBytesNoCopy();' present '0181 flush uses cached pointer'
-          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 's->mapCache = kIOMapWriteCombineCache;' present '0181 imported surface write-combined'
-          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 's->mapCache = kIOMapDefaultCache;' absent '0181 no default-cache import'
+          # 0184: probe130 maps the user pages of buffer surfaces cacheable
+          # by default (0181's write-combined alias of the cacheable kernel
+          # mapping forced uncached gathers; sweet_user_wc=1 restores it),
+          # cleans them on unlock before the seed moves, times a gather
+          # microbenchmark, reuses duplicate source rows and stops flushing
+          # surface BOs after non-fragment jobs.
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 'sweet_user_wc' present '0184 surface mapping boot-arg'
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 'kIOMapWriteCombineCache : kIOMapDefaultCache;' present '0184 cacheable user map default'
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 'SWEET SURF: unlock flush id %u' present '0184 unlock cache clean'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'SWEET FB: gather bench %u' present '0184 gather benchmark'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'reuse %llu/%llu fc %u' present '0184 row reuse count'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'mali_flush_bos(bos, nbo, (req & 1) != 0);' present '0184 completion flush fragment only'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'bool flush_surfaces' present '0184 surface flush gate'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
