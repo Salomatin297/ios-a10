@@ -308,6 +308,19 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'dst\[x\] = row\[x\];' absent '0182 scalar panel copy removed'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_fb_phase_copy_ns' present '0182 present phase timing'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'SWEET FB: phase %u wait' present '0182 present phase log'
+          # 0183: probe129 checks whether the write-combined panel mapping is
+          # the 27/156 ms split by offering sweetfb_wb=1 (write-back plus the
+          # existing end-of-present clean), splits the scaled copy into
+          # gather/panel time, prefetches source rows, and drains a touch
+          # backlog instead of clearing the IC queue (which ate swipe moves).
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweetfb_wb' present '0183 write-back panel boot-arg'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'kIOMapCopybackCache' present '0183 write-back panel mapping'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp '__builtin_prefetch' present '0183 source row prefetch'
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'gather %llu us panel %llu us' present '0183 gather/panel split log'
+          need dxb/xnu/bsd/dev/a10_touch.c '#define A10_TOUCH_MAX_EVENTS       64' present '0183 full touch queue batch'
+          need dxb/xnu/bsd/dev/a10_touch.c 'left > A10_TOUCH_MAX_EVENTS / 2' present '0183 touch backlog drain'
+          need dxb/xnu/bsd/dev/a10_touch.c 'backlog %d events, ' present '0183 touch backlog log'
+          need dxb/xnu/bsd/dev/a10_touch.c 'event queue overflow' absent '0183 destructive overflow clear removed'
           # 0181: flush through the descriptor's cached kernel pointer first;
           # the per-BO map is only a fallback.  Imported IOSurfaces are
           # mapped write-combined so CPU/GPU traffic does not use the

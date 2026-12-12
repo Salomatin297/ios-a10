@@ -1,0 +1,207 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -139,7 +139,10 @@
+ static uint64_t sweet_fb_phase_surf_ns;
+ static uint64_t sweet_fb_phase_stats_ns;
+ static uint64_t sweet_fb_phase_copy_ns;
++static uint64_t sweet_fb_phase_gather_ns;
++static uint64_t sweet_fb_phase_panel_ns;
+ static uint64_t sweet_fb_phase_tail_ns;
++static uint32_t sweet_fb_phase_id;
+ static uint32_t sweet_fb_phase_logged;
+ #define SWEET_FB_PHASE_LOG 32
+ /* Size the framebuffer reports to userland; HID uses the same space. */
+@@ -285,7 +288,30 @@
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+-	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	fPixels = 0;
++	/*
++	 * probe129: sweetfb_wb=1 maps the panel write-back instead of
++	 * write-combined.  The copy then stores into the CPU cache, and the
++	 * existing end-of-present clean+invalidate writes the frame to the
++	 * point of coherency before the display link scans it.  probe128
++	 * measured 27-156 ms per 720x1560 panel copy with write-combined
++	 * stores, so test whether the destination bus path is the limit.
++	 */
++	if (fSurface != NULL) {
++		int wb = 0;
++		if (PE_parse_boot_argn("sweetfb_wb", &wb, sizeof(wb)) && wb != 0) {
++			fMap = fSurface->memory->map(kIOMapCopybackCache);
++			if (fMap != NULL) {
++				fPixels = (uintptr_t)fMap->getVirtualAddress();
++				IOLog("SWEET FB: panel write-back mapping\n");
++			} else {
++				IOLog("SWEET FB: panel write-back map failed\n");
++			}
++		}
++		if (fPixels == 0) {
++			fPixels = fSurface->kernelAddress();
++		}
++	}
+ 	/*
+ 	 * probe128: a cacheable row buffer.  The panel mapping is normal
+ 	 * non-cacheable memory; gathering pixels into cacheable memory and
+@@ -839,27 +865,41 @@
+ 				 * panel: the kernel memcpy writes stp register
+ 				 * pairs, 16 bytes per store, one quarter of the
+ 				 * transactions for the same pixels.
++				 *
++				 * probe129: time the gather and the panel write
++				 * apart.  The source row is read 128 pixels
++				 * ahead so a cold surface-row miss is already in
++				 * flight when the gather reaches it.
+ 				 */
+ 				int64_t xstep = ((int64_t)sw << 16) / pw;
+ 				int64_t xacc = ((int64_t)(x0 - pdx) *
+ 				    ((int64_t)sw << 16)) / pw;
+ 				uint32_t *stage = fRowStage;
+-				t_phase = mach_absolute_time();
++				uint64_t gather_ns = 0;
++				uint64_t panel_ns = 0;
+ 				for (int32_t y = y0; y < y1; y++) {
+ 					int32_t v = sy + (int32_t)((int64_t)(y - pdy) * sh / ph);
+ 					const uint32_t *row = (const uint32_t *)(src + s->offset +
+ 					    (uint64_t)v * s->bytesPerRow);
++					uint64_t t_gather = mach_absolute_time();
+ 					int64_t acc = xacc;
+ 					if (stage != NULL) {
+ 						uint32_t *sp = stage;
+ 						for (int32_t x = x0; x < x1; x++) {
++							if ((x & 15) == 0) {
++								__builtin_prefetch(
++								    row + sx + (int32_t)(acc >> 16) + 128);
++							}
+ 							*sp++ = row[sx + (int32_t)(acc >> 16)];
+ 							acc += xstep;
+ 						}
++						gather_ns += sweet_fb_ns_since(t_gather);
++						t_gather = mach_absolute_time();
+ 						memcpy((void *)(fPixels +
+ 						    (uint64_t)y * fRowBytes +
+ 						    (uint64_t)x0 * 4), stage,
+ 						    (size_t)(x1 - x0) * 4);
++						panel_ns += sweet_fb_ns_since(t_gather);
+ 					} else {
+ 						volatile uint32_t *dst = (volatile uint32_t *)
+ 						    (fPixels + (uint64_t)y * fRowBytes);
+@@ -867,9 +907,13 @@
+ 							dst[x] = row[sx + (int32_t)(acc >> 16)];
+ 							acc += xstep;
+ 						}
++						panel_ns += sweet_fb_ns_since(t_gather);
+ 					}
+ 				}
+-				sweet_fb_phase_copy_ns += sweet_fb_ns_since(t_phase);
++				sweet_fb_phase_id = id;
++				sweet_fb_phase_gather_ns += gather_ns;
++				sweet_fb_phase_panel_ns += panel_ns;
++				sweet_fb_phase_copy_ns += gather_ns + panel_ns;
+ 
+ 				if (sweet_fb_fit_logged < 8) {
+ 					sweet_fb_fit_logged++;
+@@ -937,15 +981,20 @@
+ 		if (src != 0 && bpe == 4) {
+ 			/*
+ 			 * probe128: one memcpy per row (16-byte stores) instead
+-			 * of a scalar volatile store per pixel.
++			 * of a scalar volatile store per pixel.  probe129: no
++			 * gather pass here; count the memcpy as panel time so
++			 * gather plus panel stays equal to copy.
+ 			 */
+-			t_phase = mach_absolute_time();
++			uint64_t t_direct = mach_absolute_time();
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
+-			sweet_fb_phase_copy_ns += sweet_fb_ns_since(t_phase);
++			uint64_t direct_ns = sweet_fb_ns_since(t_direct);
++			sweet_fb_phase_id = id;
++			sweet_fb_phase_panel_ns += direct_ns;
++			sweet_fb_phase_copy_ns += direct_ns;
+ 		}
+ 		s->release();
+ 	}
+@@ -1000,16 +1049,20 @@
+ 	sweet_fb_phase_tail_ns += sweet_fb_ns_since(t_phase);
+ 	if (sweet_fb_phase_logged < SWEET_FB_PHASE_LOG) {
+ 		sweet_fb_phase_logged++;
+-		IOLog("SWEET FB: phase %u wait %llu us surf %llu us stats %llu us copy %llu us tail %llu us fc %u\n",
+-		    sweet_fb_phase_logged,
++		IOLog("SWEET FB: phase %u id %u wait %llu us surf %llu us stats %llu us copy %llu us gather %llu us panel %llu us tail %llu us fc %u\n",
++		    sweet_fb_phase_logged, sweet_fb_phase_id,
+ 		    sweet_fb_phase_wait_ns / 1000, sweet_fb_phase_surf_ns / 1000,
+ 		    sweet_fb_phase_stats_ns / 1000, sweet_fb_phase_copy_ns / 1000,
++		    sweet_fb_phase_gather_ns / 1000, sweet_fb_phase_panel_ns / 1000,
+ 		    sweet_fb_phase_tail_ns / 1000, sweet_fb_fit_copies);
+ 		sweet_fb_phase_wait_ns = 0;
+ 		sweet_fb_phase_surf_ns = 0;
+ 		sweet_fb_phase_stats_ns = 0;
+ 		sweet_fb_phase_copy_ns = 0;
++		sweet_fb_phase_gather_ns = 0;
++		sweet_fb_phase_panel_ns = 0;
+ 		sweet_fb_phase_tail_ns = 0;
++		sweet_fb_phase_id = 0;
+ 	}
+ }
+ 
+diff --git a/bsd/dev/a10_touch.c b/bsd/dev/a10_touch.c
+--- a/bsd/dev/a10_touch.c
++++ b/bsd/dev/a10_touch.c
+@@ -140,7 +140,14 @@
+ #define SEC_TS_STYPE_INFO          2
+ 
+ #define A10_TOUCH_EVENT_SIZE       8
+-#define A10_TOUCH_MAX_EVENTS       32
++/*
++ * probe129: the IC's queue-status field is six bits wide (0..63), so a
++ * batch has to be able to hold the whole queue.  probe128 used 32 and
++ * treated "more than 31 left" as an overflow that cleared the queue,
++ * which discarded every move event of a swipe whenever a slow present
++ * kept this thread off the CPU for ~150 ms.
++ */
++#define A10_TOUCH_MAX_EVENTS       64
+ #define A10_TOUCH_HALF_US          5
+ 
+ /*
+@@ -1620,13 +1627,20 @@
+ 	}
+ 	for (;;) {
+ 		left = e[7] & 0x3fu;
+-		if (left > A10_TOUCH_MAX_EVENTS - 1) {
+-			printf("A10 TOUCH: event queue overflow (%d), clearing\n",
+-			    left);
+-			sec_ts_write(SEC_TS_CMD_CLEAR_EVENT, NULL, 0);
+-			a10_touch_wait_ms(5);
+-			a10_touch_drop_all();
+-			return true;
++		if (left > A10_TOUCH_MAX_EVENTS / 2) {
++			/*
++			 * probe129: a deep backlog used to clear the IC
++			 * queue, so SpringBoard saw only the first down and
++			 * the final up and treated the swipe as a long
++			 * press.  Drain the backlog instead; the remaining
++			 * events stay queued if the batch limit is hit.
++			 */
++			static unsigned backlog_logs;
++			if (backlog_logs < 8) {
++				backlog_logs++;
++				printf("A10 TOUCH: backlog %d events, "
++				    "draining\n", left);
++			}
+ 		}
+ 		if ((e[0] & 0x3) == 3) {
+ 			/* Reserved event id: the read lost bit alignment. */
+@@ -1637,7 +1651,7 @@
+ 		}
+ 		a10_touch_event(e, events);
+ 		total++;
+-		if (left == 0 || total >= A10_TOUCH_MAX_EVENTS - 1) {
++		if (left == 0 || total >= A10_TOUCH_MAX_EVENTS) {
+ 			break;
+ 		}
+ 		if (!sec_ts_read(SEC_TS_READ_ONE_EVENT, e, sizeof(e))) {
