@@ -3512,3 +3512,47 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   test.  Next: pull the log to `dist/logs/probe129`, compare
   gather/panel and touch backlog lines, then restore ramdisk `10AD...`
   and boot probe122 `E4723CB7...`.
+
+### probe130: cacheable surface maps, gather reuse, icon diagnostics
+
+- Sources committed as `aa81f57` (`xnu: cacheable surface maps and
+  gather reuse (probe130)`), patch
+  `xnu/patches/0184-a10-cacheable-surfaces-gather.patch` (11,384 B,
+  LF).  0184 applies cleanly on the post-0183 base and reproduces the
+  staged sources.
+- Kernel: buffer-surface user mappings default to
+  `kIOMapDefaultCache` (0181's `kIOMapWriteCombineCache` aliased the
+  cacheable kernel heap mapping and made gathers slow);
+  `sweet_user_wc=1` restores the WC mapping for comparison.  Surface
+  unlock with a write now runs `dc civac` over the surface through the
+  cacheable kernel alias before the seed bump (`SWEET SURF: unlock
+  flush id ...`).  First 6 fitted copies log a one-shot
+  `SWEET FB: gather bench ...` read benchmark; nearest-neighbour
+  scaling reuses duplicate source rows and the phase line reports
+  `reuse <reused>/<total>`; completion cache maintenance skips surface
+  BOs for non-fragment jobs (`mali_flush_bos(..., (req & 1) != 0)`).
+- sweetgl: program-7 untextured draws are skipped only when the
+  scissor is off or covers the whole viewport (keeps CA's 150x150
+  icon-mask draws), the sampler's real `GL_TEXTURE_BINDING_2D` is
+  queried, every first surface copy is logged (`copy surf ... empty
+  %d`), and copied surfaces that sampled empty are re-copied every
+  250 ms up to 24 tries (`late content surf ...` / `empty refresh surf
+  ...`).  Marker `diag-probe130-20261212`.  Cmdline drops
+  `SWEETGL_TRACE` and keeps `sweetfb_wb=1`.
+- Tests: `test_a10_patch0184.py`, `test_sweetgl_probe130.py`; full
+  suite 84 pass.  CI `49006903046` (sweetgl) and `49006903562` (xnu)
+  green on `aa81f57`; all 0184 markers verified (`A10 port markers
+  OK`).
+- Artifacts: kernel `5F100EB0...`, 16,761,432 B; padded dylib
+  `4D1CA3A0...`, 67,108,864 B (unpadded `107FEFCE...`, 20,451,984 B);
+  boot `4B7C6838...`, 16,889,856 B; ZIP `75EE003D...`, 6,125,337 B;
+  report `work/probe130-final-artifacts.json`.
+- Dylib installed into the ramdisk first extent and `boot` flashed
+  (readback matched for both); device rebooted on probe130 for the
+  icon/performance test.  Ramdisk restore target remains
+  `10ADA8F9...` (`--dylib work/a10-ramdisk-before-probe109-64m.bin`),
+  rollback boot remains probe122 `E4723CB7...`.
+- Next: pull the log to `dist/logs/probe130` from TWRP and compare
+  icon `copy surf`/`late content` lines, `gather bench`, `unlock
+  flush` and `reuse` against probe129; then restore the ramdisk to
+  `10AD...` and boot probe122 `E4723CB7...`.
