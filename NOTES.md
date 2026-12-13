@@ -3704,3 +3704,60 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   Afterwards restore the ramdisk first 64 MiB to verified
   `10ADA8F9...` (`--dylib work/a10-ramdisk-before-probe109-64m.bin`)
   and boot probe122 `E4723CB7...`.
+
+### probe133: evidence that nothing produces icon content
+
+- Committed `8006b9d` (`sweetgl: track imported icon surfaces and log
+  uploads/FBO/sampling (probe133)`), marker
+  `diag-probe133-20261213`.  Host suite **119 pass**.
+- CI sweetgl `49156526641` green in 4m54s (macos-15).  Artifact
+  `work/ci49156526641/`: padded dylib `198F2D7D...`
+  (67,108,864 B), unpadded `9B24724B...` (20,453,280 B); the padded
+  file contains the probe133 marker and all probe133 strings.
+- Installed with `tools/a10_install_sweetgl.py --dylib
+  work/ci49156526641/sweetgl.dylib` (readback matched); boot stayed
+  probe131 `ECF63601...`; device rebooted to iOS.
+- probe133 device test (user unlocked and waited).  Log
+  `dist/logs/probe133/a10-sweetlog.txt` (313,567 B, seq 1295):
+  marker `diag-probe133-20261213` loaded.  Icon surfaces 11-17
+  (backboardd, 180x180, pitch 720, fmt 84) were imported as
+  textures 31/38/41/42/44/45/46, each with CPU centre
+  `00000000`; every one was sampled once by program 5 (the 28x28
+  surface 14 by program 77) with FBO status complete `0x8cd5` and
+  readback `lit 0/256`.  There were **zero** `probe133 upload`,
+  **zero** `probe133 teximage`, and no FBO attach/clear/draw for the
+  icon surfaces: only display surfaces 2/3 are FBO targets.  The
+  probe133 unlock census shows `nz 0` for every icon surface
+  (11-16), i.e. the CPU mappings were empty when backboardd
+  unlocked them.  After one touch at 879,776 and `exec
+  Spotlight[210]` the log ends with the usual SMP dumps.
+- Conclusion: the render server creates empty 180x180 surfaces,
+  imports and samples them, and no process ever uploads or renders
+  into them.  The remaining question is whether a late writer exists
+  at all (kernel unlock census only logs the first 12 unlocks
+  globally, so later writes were invisible).
+
+### probe134: icon-surface tracking and late re-reads (in flight)
+
+- Kernel patch `0186-a10-surface-icon-tracking.patch` (commit
+  `542b3d9`): logs every create, lookup, port handoff, lock and
+  unlock of a 180x180 surface (cap 400 lines) with the caller
+  process, an argument (read-only flag / create result) and a
+  sampled content census (`nz`, first non-zero word).  The existing
+  first-12 unlock flush census stays.
+- sweetgl commit `a012010`: `surf_tex` keeps a retained
+  `IOSurfaceRef` and import time; `probe134_reread_tick()` (called
+  from `probe133_draw_surfaces`) re-reads each 180x180 icon texture
+  at >=1.5 s and >=6 s after import, logging the CPU census
+  (`probe134 re-read`) and a forced scratch-FBO texture readback
+  (`probe134 sample`).  Marker `diag-probe134-20261213`.
+- Tests: `test_sweetgl_probe134.py`, `test_a10_patch0186.py`;
+  probe133 marker assertion moved on.  Host suite **131 pass**.
+- CI dispatched on `diag/surface-dump-probe112`: xnu `49160116928`
+  (buildtree + kernel artifacts) and sweetgl `49160119849`
+  (macos-15).  Device test: install the padded dylib, build the
+  probe134 boot from the new kernel (`work/build_probe134.py`),
+  flash `boot`, boot iOS, unlock and wait ~20-30 s, pull the log.
+  Interpretation: a writer that unlocks with `nz > 0` means the GPU
+  import/coherency drops it; no writer means the producer
+  (IconServices/CA image path) never runs.
