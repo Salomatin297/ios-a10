@@ -315,6 +315,12 @@ tex_size_bound(GLenum target, GLint level, GLsizei w, GLsizei h)
 #define FBFETCH_MAX 512
 static GLuint fbfetch_shaders[FBFETCH_MAX];
 static int n_fbfetch_shaders;
+/* probe132: shaders carrying the injected sgl_nop()/sgl_vblur() helpers */
+#define TEXFN_SHADERS_MAX 512
+static GLuint nop_shaders[TEXFN_SHADERS_MAX];
+static int n_nop_shaders;
+static GLuint vblur_shaders[TEXFN_SHADERS_MAX];
+static int n_vblur_shaders;
 static const char fbfetch_decl[] =
     "uniform lowp sampler2D sgl_fb;\n"
     "uniform highp vec2 sgl_fb_scale;\n";
@@ -397,12 +403,14 @@ static const char cm4_func[] =
  * 0x26 passes and blurs by sampling S's mips per the mask in 0x27. GLES
  * surfaces have one level (set_surface attaches level 0), so each 0x26
  * pass would draw a half-size copy into S itself: they draw nothing here
- * (sgl_nop). 0x27 blurs S in one pass instead: a 24-tap golden-angle disc,
+ * (sgl_nop) and probe132 skips those draws entirely. 0x27 blurs S in one
+ * pass instead: an 8-tap golden-angle disc (probe131 used 24 taps),
  * Gaussian weighted, radius = mask alpha (1 - alpha if minmax_dir.y, the
  * BlurParams 0x10 flag) times minmax_dir.x (BlurParams radius * 2.6, in
- * pixels) / 2, tap spacing from the texcoord derivatives (S is about
- * destination sized). ponytail: one pass, cost grows with radius only via
- * texture cache misses; a downsampled pre-pass if large blurs get slow.
+ * pixels) / 2, capped at 16 px, tap spacing from the texcoord derivatives
+ * (S is about destination sized). ponytail: one pass, cost grows with
+ * radius only via texture cache misses; a downsampled pre-pass if large
+ * blurs get slow.
  */
 static const char nop_func[] =
     "lowp vec4 sgl_nop() {\n"
@@ -419,9 +427,10 @@ static const char vblur_func[] =
     "  if (r < .5) {\n"
     "    return acc;\n"
     "  }\n"
+    "  r = min(r, 16.);\n"
     "  mediump float wsum = 1.;\n"
-    "  for (int i = 1; i <= 24; i++) {\n"
-    "    mediump float f = float(i) / 24.;\n"
+    "  for (int i = 1; i <= 8; i++) {\n"
+    "    mediump float f = float(i) / 8.;\n"
     "    mediump float ang = float(i) * 2.3999632;\n"
     "    mediump float w = exp(-2. * f);\n"
     "    acc += w * texture2D(texture0, tc + vec2(cos(ang), sin(ang)) * (sqrt(f) * r) * px);\n"
@@ -529,6 +538,12 @@ sgl_ShaderSourceARB(void *rctx, GLhandleARB shader, GLsizei count, const GLcharA
 	    strstr(src, "sgl_vblur(") != NULL) {
 		src = texfn_rewrite(src);
 	}
+	if (strstr(src, "sgl_nop(") != NULL && n_nop_shaders < TEXFN_SHADERS_MAX) {
+		nop_shaders[n_nop_shaders++] = H(shader);
+	}
+	if (strstr(src, "sgl_vblur(") != NULL && n_vblur_shaders < TEXFN_SHADERS_MAX) {
+		vblur_shaders[n_vblur_shaders++] = H(shader);
+	}
 	if (strstr(src, "GL_EXT_shader_framebuffer_fetch") != NULL || strstr(src, "gl_LastFragData") != NULL) {
 		src = fbfetch_rewrite(src);
 		if (n_fbfetch_shaders < FBFETCH_MAX) {
@@ -603,9 +618,12 @@ struct copied {
 	IOSurfaceRef surface;
 	uint32_t seed;
 	GLenum format, type;
+	GLint ifmt;             /* internal format of the allocated texture */
+	GLsizei alloc_w, alloc_h;
 	uint32_t empty;         /* every sampled word was zero at the last copy */
 	uint32_t empty_tries;   /* forced refreshes since the seed last moved */
 	uint64_t empty_ms;      /* CLOCK_MONOTONIC ms of the last forced refresh */
+	uint8_t render_target;  /* the copied texture was attached to an FBO */
 };
 static struct copied copies[TEXSZ_MAX];
 /* texture swizzle of the bound texture: identity, or A,B,G,R bytes read as RGBA */
@@ -657,7 +675,7 @@ copy_forget(GLuint tex)
 {
 	if (tex < TEXSZ_MAX && copies[tex].surface != NULL) {
 		CFRelease(copies[tex].surface);
-		copies[tex].surface = NULL;
+		memset(&copies[tex], 0, sizeof(copies[tex]));
 	}
 }
 
@@ -684,6 +702,31 @@ copy_refresh(int u, int *active)
 	} else {
 		c->empty_tries = 0;
 		c->empty_ms = 0;
+	}
+	/*
+	 * probe132: a surface CA rendered into holds those pixels in the
+	 * texture, not in the CPU mapping: copy_surface() uploaded the rows
+	 * before the GPU drew, and the IOSurface unlock bumps the seed without
+	 * writing the (still zero) CPU bytes.  Re-copying here would erase the
+	 * just-rendered icons.  Keep the texture while its CPU side is empty;
+	 * a real CPU writer shows up as non-zero rows and is copied normally.
+	 */
+	if (c->render_target && c->empty) {
+		const uint8_t *base = IOSurfaceGetBaseAddress(c->surface);
+		size_t pitch = IOSurfaceGetBytesPerRow(c->surface);
+		size_t h = IOSurfaceGetHeight(c->surface);
+		if (surface_is_empty(base, pitch, h)) {
+			static unsigned kept_logged;
+			if (seed != c->seed && kept_logged++ < 12) {
+				sweet_drm_log("sweetgl: keep GPU content surf %u tex %u %zux%zu seed %u "
+				    "(render target, CPU rows empty)", IOSurfaceGetID(c->surface), tex,
+				    IOSurfaceGetWidth(c->surface), h, seed);
+			}
+			c->seed = seed;
+			c->empty_tries = 0;
+			c->empty_ms = 0;
+			return;
+		}
 	}
 	if (*active < 0) {
 		*active = active_unit();
@@ -755,6 +798,8 @@ trace_empty_samplers(GLint prog)
  */
 #define PROG_MAX 4096
 static uint16_t prog_units[PROG_MAX];   /* bit u: a sampler reads unit u; bit 15: known */
+static uint8_t nop_programs[PROG_MAX];   /* fragment shader has the injected sgl_nop() */
+static uint8_t vblur_programs[PROG_MAX]; /* fragment shader has the injected sgl_vblur() */
 
 static void
 feedback_barrier(GLint prog)
@@ -1180,6 +1225,27 @@ fbfetch_link(GLuint program)
 	}
 }
 
+/* probe132: mark programs built from a shader with an injected helper */
+static void
+texfn_link(GLuint program, const GLuint *shaders, int n, uint8_t *out)
+{
+	if (program <= 0 || program >= PROG_MAX) {
+		return;
+	}
+	out[program] = 0;
+	GLuint attached[8];
+	GLsizei na = 0;
+	glGetAttachedShaders(program, 8, &na, attached);
+	for (GLsizei a = 0; a < na; a++) {
+		for (int i = 0; i < n; i++) {
+			if (shaders[i] == attached[a]) {
+				out[program] = 1;
+				return;
+			}
+		}
+	}
+}
+
 /*
  * Copy the current framebuffer's colour into a texture of the attachment's
  * size, bind it to the active unit and return it (0: failure).  RGBA8
@@ -1480,6 +1546,50 @@ sweetgl_draw_ring_dump(void)
 }
 
 /*
+ * probe132: QuartzCore's variable-blur mip chain (texture function 0x26)
+ * becomes sgl_nop(), so its draws write nothing, but each one still
+ * rasterizes a full surface.  probe131's log showed ~26 such fragment jobs
+ * per blur pass.  Recognise the linked programs and skip their draws.
+ */
+static bool
+skip_nop_program(void)
+{
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (prog <= 0 || prog >= PROG_MAX || !nop_programs[prog]) {
+		return false;
+	}
+	static unsigned skipped;
+	if (skipped < 8) {
+		skipped++;
+		sweet_drm_log("sweetgl: skip 0x26 nop draw %u prog %d", draw_ring_n - 1, prog);
+	}
+	return true;
+}
+
+/* probe132: one-shot radius of each variable-blur program, for the log */
+static void
+note_vblur_program(void)
+{
+	GLint prog = 0;
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	if (prog <= 0 || prog >= PROG_MAX || !vblur_programs[prog]) {
+		return;
+	}
+	static uint8_t shown[PROG_MAX];
+	if (shown[prog]) {
+		return;
+	}
+	shown[prog] = 1;
+	GLint loc = glGetUniformLocation(prog, "minmax_dir");
+	GLfloat v[4] = {0, 0, 0, 0};
+	if (loc >= 0) {
+		glGetUniformfv(prog, loc, v);
+	}
+	sweet_drm_log("sweetgl: vblur prog %d minmax_dir %.2f,%.2f,%.2f,%.2f", prog, v[0], v[1], v[2], v[3]);
+}
+
+/*
  * probe131: the draw's extent is in its vertex positions, not in the
  * scissor.  CA leaves the scissor disabled for the icon masks and limits
  * them to 150x150 through vertex_position; probe130's scissor gate skipped
@@ -1654,6 +1764,10 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 {
 	SGL_CUR(rctx);
 	draw_ring_add(mode, count);
+	if (skip_nop_program()) {
+		SGL_POST(65);
+		return;
+	}
 	if (skip_untextured_prog7(mode, count, 0, NULL, first)) {
 		SGL_POST(65);
 		return;
@@ -1665,6 +1779,7 @@ sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
 		trace_vertex_color(prog, 0, NULL, first);
 	}
+	note_vblur_program();
 	glDrawArrays(mode, first, count);
 	if (fbfetch_pending) {
 		fbfetch_pending = false;
@@ -1685,6 +1800,10 @@ sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void
 	draw_ring_add(mode, count);
 	GLint ebuf_now = 0;
 	glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf_now);
+	if (skip_nop_program()) {
+		SGL_POST(67);
+		return;
+	}
 	if (skip_untextured_prog7(mode, count, type, ebuf_now == 0 ? indices : NULL, 0)) {
 		SGL_POST(67);
 		return;
@@ -1697,6 +1816,7 @@ sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void
 		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebuf);
 		trace_vertex_color(prog, type, ebuf == 0 ? indices : NULL, 0);
 	}
+	note_vblur_program();
 	glDrawElements(mode, count, type, indices);
 	if (fbfetch_pending) {
 		fbfetch_pending = false;
@@ -1739,6 +1859,8 @@ sgl_LinkProgramARB(void *rctx, GLhandleARB program)
 	if (ok) {
 		rect_link(H(program));
 		fbfetch_link(H(program));
+		texfn_link(H(program), nop_shaders, n_nop_shaders, nop_programs);
+		texfn_link(H(program), vblur_shaders, n_vblur_shaders, vblur_programs);
 	}
 	if (dump_shaders) {
 		GLuint sh[4] = {0};
@@ -1761,6 +1883,11 @@ sgl_FramebufferTexture2DEXT(void *rctx, GLenum target, GLenum attachment, GLenum
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
 	TRACE("FramebufferTexture2D fb %d attachment %#x tex %u", fb, attachment, texture);
 	glFramebufferTexture2D(target, attachment, textarget == 0x84F5 ? GL_TEXTURE_2D : textarget, texture, level);
+	/* probe132: remember which copied surfaces CA renders into (see copy_refresh) */
+	if (attachment == GL_COLOR_ATTACHMENT0 && texture > 0 && texture < TEXSZ_MAX &&
+	    copies[texture].surface != NULL) {
+		copies[texture].render_target = 1;
+	}
 	SGL_POST(677);
 }
 
@@ -1973,6 +2100,10 @@ gl_format(GLenum format, GLenum type, unsigned *internalformat)
 	case GL_RG:
 		*internalformat = half ? GL_RG16F : GL_RG8;
 		return half ? PIPE_FORMAT_R16G16_FLOAT : PIPE_FORMAT_R8G8_UNORM;
+	case GL_RGB10_A2:
+		/* probe132: 'w30r' surfaces (30-bit RGB, 2 unused bits) */
+		*internalformat = GL_RGB10_A2;
+		return PIPE_FORMAT_B10G10R10A2_UNORM;
 	default:
 		return PIPE_FORMAT_NONE;
 	}
@@ -2005,6 +2136,9 @@ surface_format(uint32_t fourcc, size_t bpe, unsigned *internalformat)
 	case 'L016':
 		*internalformat = GL_RG8;
 		return PIPE_FORMAT_R8G8_UNORM;
+	case 'w30r':
+		/* probe132: 30-bit RGB (10 bits per component, 2 unused) */
+		return gl_format(GL_RGB10_A2, GL_UNSIGNED_INT_2_10_10_10_REV, internalformat);
 	default:
 		return PIPE_FORMAT_NONE;
 	}
@@ -2105,6 +2239,7 @@ upload_format(uint32_t fourcc, size_t bpe, GLenum *format, GLenum *type)
 	case 'RGhA': *format = GL_RGBA; *type = GL_HALF_FLOAT; break;
 	case 'L008': *format = GL_RED; break;
 	case 'L016': *format = GL_RG; break;
+	case 'w30r': *format = GL_RGBA; *type = GL_UNSIGNED_INT_2_10_10_10_REV; break;
 	default: *format = 0;
 	}
 }
@@ -2125,6 +2260,25 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 		sweet_drm_log("sweetgl: %s: surface %u %zux%zu pitch %zu: cannot copy", why, IOSurfaceGetID(s), w, h, pitch);
 		return false;
 	}
+	GLuint tex = unit_held[active_unit()];
+	struct copied *cp = tex < TEXSZ_MAX ? &copies[tex] : NULL;
+	/*
+	 * probe132: a failed attachImage (probe131's surface 19, 'w30r') leaves
+	 * GL_INVALID_FRAMEBUFFER_OPERATION pending from the draws to the
+	 * incomplete FBO; the single glGetError() below then blamed the next,
+	 * successful upload.  Drain first and report only this copy's error.
+	 */
+	unsigned stale = 0;
+	while (glGetError() != GL_NO_ERROR) {
+		stale++;
+	}
+	if (stale != 0) {
+		static unsigned stale_logged;
+		if (stale_logged++ < 8) {
+			sweet_drm_log("sweetgl: %s: drained %u stale GL error%s before surface %u copy",
+			    why, stale, stale == 1 ? "" : "s", IOSurfaceGetID(s));
+		}
+	}
 	GLint row = 0, align = 4, skip_rows = 0, skip_pixels = 0;
 	uint32_t seed = IOSurfaceGetSeed(s);
 	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
@@ -2137,14 +2291,24 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
 	GLint ifmt = format == GL_RED ? GL_R8 : format == GL_RG ? GL_RG8 :
 	    type == GL_HALF_FLOAT ? GL_RGBA16F : (GLint)format;
-	glTexImage2D(target, 0, ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
+	/*
+	 * probe132: refresh the same surface's texture in place.  The old
+	 * glTexImage2D reallocated the storage on every refresh, which also
+	 * detached the texture from any FBO CA had bound to it.
+	 */
+	bool in_place = cp != NULL && cp->surface == s && cp->alloc_w == (GLsizei)w &&
+	    cp->alloc_h == (GLsizei)h && cp->ifmt == ifmt && cp->format == format && cp->type == type;
+	if (in_place) {
+		glTexSubImage2D(target, 0, 0, 0, (GLsizei)w, (GLsizei)h, format, type, base);
+	} else {
+		glTexImage2D(target, 0, ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
+	}
 	GLenum e = glGetError();
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, align);
 	glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
 	tex_size_bound(target, 0, (GLsizei)w, (GLsizei)h);
-	GLuint tex = unit_held[active_unit()];
 	bool empty = surface_is_empty((const uint8_t *)base, pitch, h);
 	if (tex < TEXSZ_MAX) {
 		struct copied *c = &copies[tex];
@@ -2158,6 +2322,9 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 		c->seed = seed;
 		c->format = format;
 		c->type = type;
+		c->ifmt = ifmt;
+		c->alloc_w = (GLsizei)w;
+		c->alloc_h = (GLsizei)h;
 		c->empty = empty ? 1 : 0;
 	}
 	/*
@@ -2215,13 +2382,19 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		img.format = gl_format(format, type, &img.internalformat);
 	}
 	set_swizzle(target, argb);
-	if (!multi && pitch % 64 != 0) {
-		if (format == 0) {
-			upload_format(fourcc, IOSurfaceGetBytesPerElement(s), &format, &type);
-		}
-		if (format != 0) {
-			return copy_surface(s, target, format, type, w, h, pitch, why);
-		}
+	/*
+	 * probe132: the old gate copied every surface whose pitch was not a
+	 * multiple of 64.  Bifrost (arch 6) linear rows only need pixel
+	 * alignment, and the icon surfaces (180x180, pitch 720) are exactly
+	 * the ones whose GPU renders must land in the IOSurface rather than in
+	 * a private CPU-fed texture.  Import first for every single-plane
+	 * surface; keep the CPU copy as the fallback when Mesa rejects the
+	 * layout or the format has no GL/PIPE mapping.
+	 */
+	bool can_copy = !multi;
+	GLenum copy_format = format, copy_type = type;
+	if (can_copy && copy_format == 0) {
+		upload_format(fourcc, IOSurfaceGetBytesPerElement(s), &copy_format, &copy_type);
 	}
 	uint32_t handle = 0;
 	uint64_t size = 0;
@@ -2280,6 +2453,15 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		}
 	}
 	if (img.res == NULL) {
+		if (can_copy && copy_format != 0) {
+			static unsigned fallback_logged;
+			if (fallback_logged++ < 16) {
+				sweet_drm_log("sweetgl: %s: surface %u %c%c%c%c %zux%zu pitch %zu plane %u: "
+				    "%s failed, CPU copy", why, IOSurfaceGetID(s), FCC(fourcc), w, h, pitch,
+				    plane, step);
+			}
+			return copy_surface(s, target, copy_format, copy_type, w, h, pitch, why);
+		}
 		if (logged++ < 50) {
 			sweet_drm_log("sweetgl: %s: surface %u %c%c%c%c %zux%zu pitch %zu plane %u: %s failed",
 			    why, IOSurfaceGetID(s), FCC(fourcc), w, h, pitch, plane, step);

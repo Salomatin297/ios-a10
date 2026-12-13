@@ -15,8 +15,8 @@ def prog7_body():
 
 
 class SweetglProbe131Tests(unittest.TestCase):
-    def test_diag_marker_is_probe131(self):
-        self.assertIn("diag-probe131-20261212", SWEETGL)
+    def test_diag_marker_moved_on_from_probe131(self):
+        self.assertNotIn("diag-probe131-20261212", SWEETGL)
         self.assertNotIn("diag-probe130-20261212", SWEETGL)
 
     def test_position_bbox_reads_the_bound_client_array(self):
