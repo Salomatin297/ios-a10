@@ -18,8 +18,8 @@ def function_body(name):
 
 
 class SweetglProbe132Tests(unittest.TestCase):
-    def test_diag_marker_is_probe132(self):
-        self.assertIn("diag-probe132-20261212", SWEETGL)
+    def test_diag_marker_moved_on_from_probe132(self):
+        self.assertNotIn("diag-probe132-20261212", SWEETGL)
         self.assertNotIn("diag-probe131-20261212", SWEETGL)
         self.assertNotIn("diag-probe130-20261212", SWEETGL)
 
@@ -32,7 +32,7 @@ class SweetglProbe132Tests(unittest.TestCase):
         self.assertIn("upload_format(fourcc", gate)
 
         start = EAGL.index("if (img.res == NULL) {")
-        end = EAGL.index("copy_forget(unit_held", start)
+        end = EAGL.index("_mesa_EGLImageTargetTexture2DOES", start)
         fallback = EAGL[start:end]
         self.assertIn("can_copy && copy_format != 0", fallback)
         self.assertIn("failed, CPU copy", fallback)

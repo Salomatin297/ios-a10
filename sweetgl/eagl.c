@@ -679,6 +679,136 @@ copy_forget(GLuint tex)
 	}
 }
 
+/*
+ * probe133: the six home-screen icon surfaces (backboardd, 180x180) are
+ * imported as EGLImage textures and then never show content.  copies[] only
+ * tracks CPU-fed textures; remember the imported ones separately so an
+ * upload, an FBO attachment or the first sampling draw can be logged for
+ * each.  A texture name is one surface in the single backboardd context.
+ */
+struct surf_tex {
+	uint32_t id;
+	uint16_t w, h;
+	uint8_t attached, sampled, drawn, cleared, uploads;
+};
+static struct surf_tex surf_tex[TEXSZ_MAX];
+struct surf_fbo {
+	GLint fb;
+	GLuint tex;
+};
+static struct surf_fbo surf_fbos[256];
+static GLuint probe133_fbo;
+
+static void
+surf_tex_forget(GLuint tex)
+{
+	if (tex < TEXSZ_MAX) {
+		memset(&surf_tex[tex], 0, sizeof(surf_tex[tex]));
+	}
+}
+
+static void
+surf_tex_note(GLuint tex, IOSurfaceRef s, GLsizei w, GLsizei h)
+{
+	if (tex == 0 || tex >= TEXSZ_MAX) {
+		return;
+	}
+	struct surf_tex *st = &surf_tex[tex];
+	uint32_t id = IOSurfaceGetID(s);
+	if (st->id != id || st->w != (uint16_t)w || st->h != (uint16_t)h) {
+		memset(st, 0, sizeof(*st));
+		st->id = id;
+		st->w = (uint16_t)w;
+		st->h = (uint16_t)h;
+	}
+}
+
+static void
+surf_tex_cpu_center(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint8_t out[4])
+{
+	const uint8_t *base = IOSurfaceGetBaseAddress(s);
+	memset(out, 0, 4);
+	if (base != NULL && w > 0 && h > 0) {
+		memcpy(out, base + (h / 2) * pitch + (w / 2) * IOSurfaceGetBytesPerElement(s), 4);
+	}
+}
+
+/*
+ * Read a 16x16 block from the centre of an imported surface texture the
+ * first time a draw samples it.  Sampled through a scratch FBO unless the
+ * texture is the current draw target, where glReadPixels reads it directly.
+ */
+static void
+surf_tex_read(GLuint tex, const char *why, int unit, GLint prog)
+{
+	if (tex == 0 || tex >= TEXSZ_MAX || surf_tex[tex].id == 0 || surf_tex[tex].sampled) {
+		return;
+	}
+	struct surf_tex *st = &surf_tex[tex];
+	st->sampled = 1;
+	GLsizei rw = st->w < 16 ? st->w : 16;
+	GLsizei rh = st->h < 16 ? st->h : 16;
+	if (rw == 0 || rh == 0) {
+		return;
+	}
+	GLint fb = 0, prev_active = GL_TEXTURE0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+	uint8_t px[16 * 16 * 4] = {0};
+	GLenum status = GL_FRAMEBUFFER_COMPLETE;
+	const char *where = "fbo";
+	struct surf_fbo *fs = &surf_fbos[(uint32_t)fb & 255];
+	if (fs->fb == fb && fs->tex == tex) {
+		where = "current";
+		status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+		if (status == GL_FRAMEBUFFER_COMPLETE) {
+			glReadPixels((st->w - rw) / 2, (st->h - rh) / 2, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		}
+	} else {
+		if (probe133_fbo == 0) {
+			glGenFramebuffers(1, &probe133_fbo);
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, probe133_fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+		status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+		if (status == GL_FRAMEBUFFER_COMPLETE) {
+			glReadPixels((st->w - rw) / 2, (st->h - rh) / 2, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		}
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fb);
+	}
+	GLenum err = glGetError();
+	glActiveTexture((GLenum)prev_active);
+	size_t lit = 0;
+	for (size_t i = 0; i < sizeof(px); i += 4) {
+		lit += px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0 || px[i + 3] != 0;
+	}
+	sweet_drm_log("sweetgl: probe133 sample %s tex %u surf %u %ux%u u%d prog %d %s status %#x "
+	    "lit %zu/%zu px %02x%02x%02x%02x %02x%02x%02x%02x err %#x", why, tex, st->id, st->w, st->h,
+	    unit, prog, where, status, lit, sizeof(px) / 4, px[0], px[1], px[2], px[3], px[4], px[5],
+	    px[6], px[7], err);
+}
+
+static void
+probe133_draw_surfaces(GLint prog)
+{
+	GLint fb = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	struct surf_fbo *fs = &surf_fbos[(uint32_t)fb & 255];
+	if (fs->fb == fb && fs->tex > 0 && fs->tex < TEXSZ_MAX && surf_tex[fs->tex].id != 0 &&
+	    !surf_tex[fs->tex].drawn) {
+		surf_tex[fs->tex].drawn = 1;
+		sweet_drm_log("sweetgl: probe133 draw surface tex %u surf %u fb %d prog %d", fs->tex,
+		    surf_tex[fs->tex].id, fb, prog);
+	}
+	for (int u = 0; u < UNITS; u++) {
+		GLuint tex = unit_held[u];
+		if (tex > 0 && tex < TEXSZ_MAX && surf_tex[tex].id != 0) {
+			surf_tex_read(tex, "draw", u, prog);
+		}
+	}
+}
+
 static void
 copy_refresh(int u, int *active)
 {
@@ -1421,6 +1551,7 @@ draw_prep(GLenum mode, GLsizei count)
 			copy_refresh(u, &active);
 		}
 	}
+	probe133_draw_surfaces(prog);
 	if (unit >= 0 && unit < UNITS && scale >= 0) {
 		GLuint tex = unit_rect[unit];
 		if (tex < TEXSZ_MAX) {
@@ -1473,6 +1604,7 @@ sgl_DeleteTextures(void *rctx, GLsizei n, const GLuint *textures)
 	SGL_CUR(rctx);
 	for (GLsizei i = 0; i < n; i++) {
 		copy_forget(textures[i]);
+		surf_tex_forget(textures[i]);
 		if (textures[i] < TEXSZ_MAX) {
 			tex_argb[textures[i]] = 0;      /* a reused name starts unswizzled */
 		}
@@ -1888,6 +2020,22 @@ sgl_FramebufferTexture2DEXT(void *rctx, GLenum target, GLenum attachment, GLenum
 	    copies[texture].surface != NULL) {
 		copies[texture].render_target = 1;
 	}
+	/* probe133: log the first FBO attachment of an imported surface */
+	if (attachment == GL_COLOR_ATTACHMENT0) {
+		struct surf_fbo *fs = &surf_fbos[(uint32_t)fb & 255];
+		if (texture > 0 && texture < TEXSZ_MAX && surf_tex[texture].id != 0) {
+			GLenum status = glCheckFramebufferStatus(target);
+			fs->fb = fb;
+			fs->tex = texture;
+			if (!surf_tex[texture].attached) {
+				surf_tex[texture].attached = 1;
+				sweet_drm_log("sweetgl: probe133 FBO attach tex %u surf %u fb %d attachment %#x "
+				    "status %#x", texture, surf_tex[texture].id, fb, attachment, status);
+			}
+		} else if (fs->fb == fb) {
+			fs->tex = 0;
+		}
+	}
 	SGL_POST(677);
 }
 
@@ -1913,6 +2061,17 @@ sgl_Clear(void *rctx, GLbitfield mask)
 	GLint sc[4] = {0};
 	glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
 	glGetIntegerv(GL_SCISSOR_BOX, sc);
+	if ((mask & GL_COLOR_BUFFER_BIT) && fb > 0) {
+		struct surf_fbo *fs = &surf_fbos[(uint32_t)fb & 255];
+		if (fs->fb == fb && fs->tex > 0 && fs->tex < TEXSZ_MAX && surf_tex[fs->tex].id != 0 &&
+		    !surf_tex[fs->tex].cleared) {
+			surf_tex[fs->tex].cleared = 1;
+			sweet_drm_log("sweetgl: probe133 clear surface tex %u surf %u fb %d color "
+			    "%.3g,%.3g,%.3g,%.3g scissor %d %d,%d %dx%d", fs->tex,
+			    surf_tex[fs->tex].id, fb, cc[0], cc[1], cc[2], cc[3],
+			    glIsEnabled(GL_SCISSOR_TEST), sc[0], sc[1], sc[2], sc[3]);
+		}
+	}
 	if ((mask & GL_COLOR_BUFFER_BIT) && trace_left > 0) {
 		draw_ring_add(0, -1);   /* a clear in the draw ring (count -1) */
 		/* main-surface clears are rare and can erase a composed frame: log them */
@@ -1954,9 +2113,36 @@ sgl_TexSubImage2D(void *rctx, GLenum target, GLint level, GLint x, GLint y, GLsi
 {
 	SGL_CUR(rctx);
 	target = SGL_TGT(target);
-	TRACE("TexSubImage2D tex %u level %d at %d,%d %dx%d fmt %#x type %#x row %d", unit_held[active_unit()],
+	GLuint tex = unit_held[active_unit()];
+	struct surf_tex *st = tex < TEXSZ_MAX ? &surf_tex[tex] : NULL;
+	bool surf = st != NULL && st->id != 0;
+	bool icon = tex < TEXSZ_MAX && tex_w[tex] == 180 && tex_h[tex] == 180;
+	unsigned stale = 0;
+	if (surf || icon) {
+		while (glGetError() != GL_NO_ERROR) {
+			stale++;
+		}
+	}
+	TRACE("TexSubImage2D tex %u level %d at %d,%d %dx%d fmt %#x type %#x row %d", tex,
 	    level, x, y, width, height, format, type, unpack_row());
 	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);
+	if (surf || icon) {
+		GLenum e = glGetError();
+		uint32_t src = 0;
+		if (pixels != NULL) {
+			memcpy(&src, pixels, 4);
+		}
+		static unsigned logged;
+		if (logged++ < 32) {
+			sweet_drm_log("sweetgl: probe133 upload tex %u surf %u %dx%d at %d,%d %dx%d "
+			    "fmt %#x/%#x src %08x stale %u err %#x", tex, surf ? st->id : 0,
+			    tex < TEXSZ_MAX ? tex_w[tex] : 0, tex < TEXSZ_MAX ? tex_h[tex] : 0, x, y,
+			    width, height, format, type, src, stale, e);
+		}
+		if (surf) {
+			st->uploads++;
+		}
+	}
 	SGL_POST(307);
 }
 
@@ -1968,14 +2154,33 @@ sgl_TexImage2D(void *rctx, GLenum target, GLint level, GLint internalformat, GLs
 	SGL_CUR(rctx);
 	GLenum asked = target;
 	target = SGL_TGT(target);
+	GLuint tex = unit_held[active_unit()];
+	bool was_surf = tex < TEXSZ_MAX && surf_tex[tex].id != 0;
+	bool icon = tex < TEXSZ_MAX && width == 180 && height == 180;
 	TRACE("TexImage2D target %#x unit %d tex %u level %d ifmt %#x %dx%d fmt %#x type %#x row %d", asked,
-	    active_unit(), unit_held[active_unit()], level, internalformat, width, height, format, type, unpack_row());
-	copy_forget(unit_held[active_unit()]);
+	    active_unit(), tex, level, internalformat, width, height, format, type, unpack_row());
+	copy_forget(tex);
 	set_swizzle(target, false);
 	if (format == GL_BGRA_EXT && (internalformat == GL_RGBA || internalformat == GL_RGBA8)) {
 		internalformat = GL_BGRA_EXT;
 	}
 	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+	if (was_surf || icon) {
+		GLenum e = glGetError();
+		uint32_t src = 0;
+		if (pixels != NULL) {
+			memcpy(&src, pixels, 4);
+		}
+		static unsigned logged;
+		if (logged++ < 24) {
+			sweet_drm_log("sweetgl: probe133 teximage tex %u surf %u level %d %dx%d ifmt %#x "
+			    "fmt %#x/%#x src %08x err %#x", tex, was_surf ? surf_tex[tex].id : 0, level,
+			    width, height, internalformat, format, type, src, e);
+		}
+		if (was_surf && e == GL_NO_ERROR) {
+			surf_tex_forget(tex);
+		}
+	}
 	SGL_POST(301);
 	tex_size_bound(target, level, width, height);
 }
@@ -2309,6 +2514,7 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 	glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
 	tex_size_bound(target, 0, (GLsizei)w, (GLsizei)h);
+	surf_tex_forget(tex);
 	bool empty = surface_is_empty((const uint8_t *)base, pitch, h);
 	if (tex < TEXSZ_MAX) {
 		struct copied *c = &copies[tex];
@@ -2468,11 +2674,23 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		}
 		return false;
 	}
-	copy_forget(unit_held[active_unit()]);
+	GLuint tex = unit_held[active_unit()];
+	copy_forget(tex);
 	_mesa_EGLImageTargetTexture2DOES(target, (GLeglImageOES)&img);
 	GLenum e = glGetError();
 	tex_size_bound(target, 0, (GLsizei)w, (GLsizei)h);
 	pipe_resource_reference(&img.res, NULL);
+	if (e == GL_NO_ERROR && tex > 0 && tex < TEXSZ_MAX) {
+		surf_tex_note(tex, s, (GLsizei)w, (GLsizei)h);
+		uint8_t c[4];
+		surf_tex_cpu_center(s, w, h, pitch, c);
+		static unsigned probe_import_logged;
+		if (probe_import_logged++ < 24) {
+			sweet_drm_log("sweetgl: probe133 import tex %u surf %u %zux%zu pitch %zu fmt %d "
+			    "cpu %02x%02x%02x%02x", tex, IOSurfaceGetID(s), w, h, pitch, img.format,
+			    c[0], c[1], c[2], c[3]);
+		}
+	}
 	if (trace_left > 0) {
 		const uint8_t *base = IOSurfaceGetBaseAddress(s);
 		const uint8_t *c = base ? base + (h / 2) * pitch + (w / 2) * IOSurfaceGetBytesPerElement(s) : NULL;
