@@ -690,6 +690,9 @@ struct surf_tex {
 	uint32_t id;
 	uint16_t w, h;
 	uint8_t attached, sampled, drawn, cleared, uploads;
+	IOSurfaceRef surface;   /* probe134: re-read the CPU mapping after import */
+	uint64_t import_ms;
+	uint8_t reread15, reread60;
 };
 static struct surf_tex surf_tex[TEXSZ_MAX];
 struct surf_fbo {
@@ -703,6 +706,9 @@ static void
 surf_tex_forget(GLuint tex)
 {
 	if (tex < TEXSZ_MAX) {
+		if (surf_tex[tex].surface != NULL) {
+			CFRelease(surf_tex[tex].surface);
+		}
 		memset(&surf_tex[tex], 0, sizeof(surf_tex[tex]));
 	}
 }
@@ -716,10 +722,15 @@ surf_tex_note(GLuint tex, IOSurfaceRef s, GLsizei w, GLsizei h)
 	struct surf_tex *st = &surf_tex[tex];
 	uint32_t id = IOSurfaceGetID(s);
 	if (st->id != id || st->w != (uint16_t)w || st->h != (uint16_t)h) {
+		if (st->surface != NULL) {
+			CFRelease(st->surface);
+		}
 		memset(st, 0, sizeof(*st));
 		st->id = id;
 		st->w = (uint16_t)w;
 		st->h = (uint16_t)h;
+		st->surface = (IOSurfaceRef)CFRetain(s);
+		st->import_ms = sweetgl_now_ms();
 	}
 }
 
@@ -734,18 +745,58 @@ surf_tex_cpu_center(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint8_t ou
 }
 
 /*
+ * probe134: count non-zero words across a surface's CPU mapping, the same
+ * sampling density the kernel probe134 census uses.
+ */
+static void
+surf_tex_cpu_census(IOSurfaceRef s, uint32_t *nzOut, uint32_t *nsampOut, uint32_t *firstOut)
+{
+	const uint8_t *base = s != NULL ? IOSurfaceGetBaseAddress(s) : NULL;
+	size_t pitch = s != NULL ? IOSurfaceGetBytesPerRow(s) : 0;
+	size_t h = s != NULL ? IOSurfaceGetHeight(s) : 0;
+	uint32_t nz = 0, nsamp = 0, first = 0;
+
+	*nzOut = 0;
+	*nsampOut = 0;
+	*firstOut = 0;
+	if (base == NULL || pitch < 4 || h == 0) {
+		return;
+	}
+	size_t words = pitch * h / 4;
+	size_t step = words / 1024 + 1;
+	const uint32_t *p = (const uint32_t *)base;
+	for (size_t i = 0; i < words; i += step) {
+		uint32_t v = p[i];
+		nsamp++;
+		if (v != 0) {
+			nz++;
+			if (first == 0) {
+				first = v;
+			}
+		}
+	}
+	*nzOut = nz;
+	*nsampOut = nsamp;
+	*firstOut = first;
+}
+
+/*
  * Read a 16x16 block from the centre of an imported surface texture the
  * first time a draw samples it.  Sampled through a scratch FBO unless the
  * texture is the current draw target, where glReadPixels reads it directly.
+ * probe134 re-reads an already sampled surface when force is set.
  */
 static void
-surf_tex_read(GLuint tex, const char *why, int unit, GLint prog)
+surf_tex_read(GLuint tex, const char *why, int unit, GLint prog, const char *tag, int force)
 {
-	if (tex == 0 || tex >= TEXSZ_MAX || surf_tex[tex].id == 0 || surf_tex[tex].sampled) {
+	if (tex == 0 || tex >= TEXSZ_MAX || surf_tex[tex].id == 0 ||
+	    (!force && surf_tex[tex].sampled)) {
 		return;
 	}
 	struct surf_tex *st = &surf_tex[tex];
-	st->sampled = 1;
+	if (!force) {
+		st->sampled = 1;
+	}
 	GLsizei rw = st->w < 16 ? st->w : 16;
 	GLsizei rh = st->h < 16 ? st->h : 16;
 	if (rw == 0 || rh == 0) {
@@ -783,15 +834,54 @@ surf_tex_read(GLuint tex, const char *why, int unit, GLint prog)
 	for (size_t i = 0; i < sizeof(px); i += 4) {
 		lit += px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0 || px[i + 3] != 0;
 	}
-	sweet_drm_log("sweetgl: probe133 sample %s tex %u surf %u %ux%u u%d prog %d %s status %#x "
-	    "lit %zu/%zu px %02x%02x%02x%02x %02x%02x%02x%02x err %#x", why, tex, st->id, st->w, st->h,
+	sweet_drm_log("sweetgl: %s %s tex %u surf %u %ux%u u%d prog %d %s status %#x "
+	    "lit %zu/%zu px %02x%02x%02x%02x %02x%02x%02x%02x err %#x", tag, why, tex, st->id, st->w, st->h,
 	    unit, prog, where, status, lit, sizeof(px) / 4, px[0], px[1], px[2], px[3], px[4], px[5],
 	    px[6], px[7], err);
+}
+
+/*
+ * probe134: probe133 sampled the six icon textures once and found all-zero
+ * pixels.  Re-read them 1.5 s and 6 s after import to tell a late producer
+ * (CPU census or GPU readback turns non-zero) from none at all.
+ */
+static void
+probe134_reread(GLuint tex, uint64_t age)
+{
+	struct surf_tex *st = &surf_tex[tex];
+	uint32_t nz = 0, nsamp = 0, first = 0;
+
+	surf_tex_cpu_census(st->surface, &nz, &nsamp, &first);
+	sweet_drm_log("sweetgl: probe134 re-read %llums surf %u tex %u %ux%u cpu nz %u/%u "
+	    "first %08x", (unsigned long long)age, st->id, tex, st->w, st->h, nz, nsamp, first);
+	surf_tex_read(tex, "reread", -1, -1, "probe134 sample", 1);
+}
+
+static void
+probe134_reread_tick(void)
+{
+	uint64_t now = sweetgl_now_ms();
+	for (GLuint tex = 1; tex < TEXSZ_MAX; tex++) {
+		struct surf_tex *st = &surf_tex[tex];
+		if (st->id == 0 || st->surface == NULL || st->w != 180 || st->h != 180) {
+			continue;
+		}
+		uint64_t age = now - st->import_ms;
+		if (!st->reread15 && age >= 1500) {
+			st->reread15 = 1;
+			probe134_reread(tex, age);
+		}
+		if (!st->reread60 && age >= 6000) {
+			st->reread60 = 1;
+			probe134_reread(tex, age);
+		}
+	}
 }
 
 static void
 probe133_draw_surfaces(GLint prog)
 {
+	probe134_reread_tick();
 	GLint fb = 0;
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
 	struct surf_fbo *fs = &surf_fbos[(uint32_t)fb & 255];
@@ -804,7 +894,7 @@ probe133_draw_surfaces(GLint prog)
 	for (int u = 0; u < UNITS; u++) {
 		GLuint tex = unit_held[u];
 		if (tex > 0 && tex < TEXSZ_MAX && surf_tex[tex].id != 0) {
-			surf_tex_read(tex, "draw", u, prog);
+			surf_tex_read(tex, "draw", u, prog, "probe133 sample", 0);
 		}
 	}
 }

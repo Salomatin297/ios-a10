@@ -18,8 +18,8 @@ def function_body(name):
 
 
 class SweetglProbe133Tests(unittest.TestCase):
-    def test_diag_marker_is_probe133(self):
-        self.assertIn("diag-probe133-20261213", SWEETGL)
+    def test_diag_marker_moved_on_from_probe133(self):
+        self.assertNotIn("diag-probe133-20261213", SWEETGL)
         self.assertNotIn("diag-probe132-20261212", SWEETGL)
         self.assertNotIn("diag-probe131-20261212", SWEETGL)
 
