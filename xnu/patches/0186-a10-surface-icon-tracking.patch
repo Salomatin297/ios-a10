@@ -1,0 +1,128 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7ae8186..40b4158 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -142,6 +142,65 @@ SweetSurface::kernelAddress()
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+ }
+ 
++/*
++ * probe134: the six home-screen app icons are 180x180 BGRA surfaces created
++ * by backboardd; probe133 shows they are imported and sampled as textures
++ * while nobody uploads or renders into them.  Log every create, lookup,
++ * port handoff, lock and unlock of a 180x180 surface for one boot, with the
++ * caller's name and the content the writer left at unlock time.  That
++ * separates "a producer writes but the GPU import misses it" from "no
++ * producer ever runs".
++ */
++static bool
++sweet_surface_probe134(SweetSurface *s)
++{
++	return s != NULL && s->width == 180 && s->height == 180;
++}
++
++static void
++sweet_surface_probe134_log(const char *op, SweetSurface *s, uint32_t arg,
++    uint32_t nz, uint32_t first)
++{
++	static uint32_t logged;
++	char name[32];
++
++	if (!sweet_surface_probe134(s) || logged >= 400) {
++		return;
++	}
++	proc_selfname(name, sizeof(name));
++	logged++;
++	IOLog("SWEET SURF: probe134 %s %s id %u arg %u nz %u first %08x\n",
++	    op, name, s->id, arg, nz, first);
++}
++
++static void
++sweet_surface_probe134_census(SweetSurface *s, uint32_t *nzOut, uint32_t *firstOut)
++{
++	uintptr_t base = s->kernelAddress();
++	size_t len = s->memory != NULL ? (size_t)s->memory->getLength() : 0;
++	uint32_t nz = 0, first = 0;
++
++	*nzOut = 0;
++	*firstOut = 0;
++	if (base == 0 || len == 0 || len > (1u << 20)) {
++		return;
++	}
++	const uint32_t *p = (const uint32_t *)base;
++	uint32_t words = (uint32_t)(len / 4);
++	uint32_t step = words / 1024 + 1;
++	for (uint32_t i = 0; i < words; i += step) {
++		uint32_t v = p[i];
++		if (v != 0) {
++			nz++;
++			if (first == 0) {
++				first = v;
++			}
++		}
++	}
++	*nzOut = nz;
++	*firstOut = first;
++}
++
+ static uint32_t *
+ sweet_surface_seed(SweetSurface *s)
+ {
+@@ -777,6 +836,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		    s->bytesPerRow, s->planeCount, s->allocSize, s->offset,
+ 		    s->mapCache, props->getCount(), ret);
+ 	}
++	sweet_surface_probe134_log("create", s, (uint32_t)ret, 0, 0);
+ 	props->release();
+ 	if (ret != kIOReturnSuccess) {
+ 		s->release();
+@@ -809,6 +869,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+ 		IOReturn ret = kIOReturnNotFound;
+ 		if (s != NULL) {
++			sweet_surface_probe134_log("lookup", s, 0, 0, 0);
+ 			ret = sweet_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
+ 			s->release();
+ 		}
+@@ -820,6 +881,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
+ 		SweetSurface *s = OSDynamicCast(SweetSurface, obj);
+ 		if (ret == kIOReturnSuccess) {
++			sweet_surface_probe134_log("lookup-port", s, 0, 0, 0);
+ 			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
+ 		}
+ 		OSSafeReleaseNULL(obj);
+@@ -834,6 +896,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		}
+ 		args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
+ 		args->scalarOutputCount = 1;
++		sweet_surface_probe134_log("send-port", s, 0, 0, 0);
+ 		s->release();
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+@@ -907,6 +970,12 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (sweet_surface_probe134(s)) {
++		uint32_t nz = 0, first = 0;
++		sweet_surface_probe134_census(s, &nz, &first);
++		sweet_surface_probe134_log("lock", s, (uint32_t)(uintptr_t)options,
++		    nz, first);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+@@ -971,6 +1040,12 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 			logged++;
+ 		}
+ 	}
++	if (sweet_surface_probe134(s)) {
++		uint32_t nz = 0, first = 0;
++		sweet_surface_probe134_census(s, &nz, &first);
++		sweet_surface_probe134_log("unlock", s,
++		    wrote ? 1 : (uint32_t)(uintptr_t)options, nz, first);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, wrote);
+ 	s->release();
+ 	return ret;
