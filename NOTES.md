@@ -3673,15 +3673,34 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   `work/ci49119102996/`: padded dylib `6D2E933F...` (67,108,864 B),
   unpadded `65AC6B9C...` (20,452,768 B); the padded file contains
   `diag-probe132-20261212` and not the probe131 marker.
-- Pending (device work, not done): put the phone in TWRP with USB
-  (`adb devices` was empty on 2026-12-13, so no install was
-  attempted), dry-run then install the padded dylib into the ramdisk
-  extent with `tools/a10_install_sweetgl.py --dylib
-  work/ci49119102996/sweetgl.dylib` (no boot flash; boot stays
-  probe131 `ECF63601...`), reboot iOS, test icons/blur, pull the log
-  to `dist/logs/probe132` (`tools/a10_log_pull.py`), check for
-  `keep GPU content`, `failed, CPU copy`, `import surf ... w30r`,
-  drained-error and `skip 0x26 nop draw` lines and the changed job
-  counts.  Afterwards restore the ramdisk first 64 MiB to verified
+- Installed: padded dylib written into the ramdisk extent with
+  `tools/a10_install_sweetgl.py --dylib
+  work/ci49119102996/sweetgl.dylib` (readback `6D2E933F...` matched);
+  boot left on probe131 `ECF63601...`; device rebooted to iOS.
+- probe132 device test (user: "Ничего не изменилось").  Log
+  `dist/logs/probe132/a10-sweetlog.txt` (230,970 B):
+  marker `diag-probe132-20261212` loaded, one EAGLContext, no
+  probe131 marker.  Icons 11-17 (backboardd, 180x180 pitch 720,
+  surface fmt 0) were imported directly (`import surf ... fmt 84`,
+  Mesa `wsi 720 row 720`, bases `0x17480000`-`0x176b0000`), with
+  **zero** `copy surf`/`failed, CPU copy` fallbacks.  The only touch
+  was one unlock swipe (down `722,2427` -> up `893,123`); Settings
+  was never pressed, so there is **no `attachImage`** at all (the
+  w30r surface 19 and 23x23/28x28 SpringBoard surfaces of probe131
+  never appeared), no `keep GPU content`, no `skip 0x26 nop draw`,
+  no `vblur prog`, and no drained-error lines.  `keep prog 7
+  untextured draw` lines at `(69,213)`/`(591,213)` show the home
+  screen was composited; the log then idles (72 jobs / 57.7 s) and
+  reports 0 swaps for the last three 10 s windows (screen off /
+  auto-lock).  So the probe132-specific paths (attach w30r, blur
+  skip, refresh keep) were not exercised by this test.  Icon
+  surfaces still showed `nz 0` at creation (expected: GPU content is
+  not in the CPU mapping).
+- Next: repeat the device test with an actual icon press/hold and
+  open Settings (then pull `dist/logs/probe133` from TWRP); if the
+  home-screen icons are still blank, add targeted one-shot logging
+  for surface-backed FBO attachments (`glFramebufferTexture2DEXT`)
+  and `glTexSubImage2D` uploads to prove who fills surfaces 11-17.
+  Afterwards restore the ramdisk first 64 MiB to verified
   `10ADA8F9...` (`--dylib work/a10-ramdisk-before-probe109-64m.bin`)
   and boot probe122 `E4723CB7...`.
