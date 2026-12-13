@@ -3619,3 +3619,69 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
   restore target remains `10ADA8F9...`
   (`--dylib work/a10-ramdisk-before-probe109-64m.bin`), rollback boot
   probe122 `E4723CB7...`.
+- probe131 device test (user): panel gather 4.8-12 ms, panel 0.8 ms,
+  touch works.  Log `dist/logs/probe131/a10-sweetlog.txt`: 50-60
+  fragment jobs and ~1000-1100 ms GPU busy per ~2 s window; ~26 nop
+  mip draws plus one 24-tap blur per blurred layer.  Surface 19
+  (`w30r` 281x609) attach failed (`format failed`) and exactly 8
+  one-shot refresh `0x506` errors followed immediately, with no later
+  refresh errors: a stale `GL_INVALID_FRAMEBUFFER_OPERATION` from
+  draws to the incomplete FBO, not an upload failure.  Icon surfaces
+  11-18 (backboardd, 180x180 pitch 720, fmt 0) were CPU-copied empty
+  (`nz 0`) and never re-read; 0 `late content` lines.
+
+### probe132: sweetgl-only icon refresh fix and cheaper variable blur
+
+- Committed `834281c` (`sweetgl: import-first surfaces, w30r support,
+  cheaper variable blur (probe132)`), `sweetgl/eagl.c` +214/-17 and
+  the marker in `sweetgl/sweetgl.c`.  No kernel change: probe131's
+  kernel/boot `ECF63601...` stands.
+- Direct panfrost import first for every single-plane surface: G71 is
+  `PAN_ARCH == 6` (Bifrost), and
+  `pan_linear_or_tiled_row_align_req()` returns the component size
+  (1 byte for RGBA8) on arch < 7, so pitches 720/92/112/80/148/348
+  are legal linear imports.  The old `pitch % 64` gate forced the
+  icon surfaces through the CPU copy path, so GPU icon renders never
+  landed in the IOSurface.  `copy_surface` remains the fallback when
+  Mesa rejects the layout (`... failed, CPU copy` log).
+- `w30r` (`0x77333072`, bits 0-9/10-19/20-29 = B/G/R) maps to
+  `GL_RGB10_A2` + `PIPE_FORMAT_B10G10R10A2_UNORM` for import, and to
+  `GL_RGBA` + `GL_UNSIGNED_INT_2_10_10_10_REV` for the upload
+  fallback.  Both constants exist in Mesa 26.2.4 `GL/gl.h`/`glext.h`.
+- `copy_surface` drains pending GL errors before uploading, so the
+  stale `0x506` from a failed `w30r` attach is no longer blamed on
+  the next (successful) copy; refreshes of the same surface use
+  `glTexSubImage2D` on the existing storage (tracked `alloc_w/h`,
+  `ifmt`, format, type) instead of reallocating with
+  `glTexImage2D`, which also detached FBO attachments.
+  `copy_refresh` records `render_target` (set in
+  `sgl_FramebufferTexture2DEXT`) and keeps the GPU-rendered texture
+  while the surface's CPU rows are empty, instead of erasing it by
+  re-copying zeros.
+- Variable blur: `0x26` `sgl_nop` mip draws are now skipped entirely
+  before `draw_prep` (programs marked by `texfn_link` from shaders
+  carrying the injected helpers; logged `skip 0x26 nop draw`), and
+  `0x27` `sgl_vblur` drops from 24 to 8 taps with the radius clamped
+  to 16 px (`note_vblur_program` logs each program's `minmax_dir`
+  once).  Marker `diag-probe132-20261212`.
+- Tests: `tests/test_sweetgl_probe132.py` (new, 9 tests);
+  `test_sweetgl_probe131.py` marker assertion updated so it no
+  longer requires the probe131 marker.  Full host suite **112 pass**
+  (`python -m unittest discover -s tests`).
+- CI: sweetgl `49119102996` green in 3m39s (macos-15,
+  workflow_dispatch on `diag/surface-dump-probe112`).  Artifact in
+  `work/ci49119102996/`: padded dylib `6D2E933F...` (67,108,864 B),
+  unpadded `65AC6B9C...` (20,452,768 B); the padded file contains
+  `diag-probe132-20261212` and not the probe131 marker.
+- Pending (device work, not done): put the phone in TWRP with USB
+  (`adb devices` was empty on 2026-12-13, so no install was
+  attempted), dry-run then install the padded dylib into the ramdisk
+  extent with `tools/a10_install_sweetgl.py --dylib
+  work/ci49119102996/sweetgl.dylib` (no boot flash; boot stays
+  probe131 `ECF63601...`), reboot iOS, test icons/blur, pull the log
+  to `dist/logs/probe132` (`tools/a10_log_pull.py`), check for
+  `keep GPU content`, `failed, CPU copy`, `import surf ... w30r`,
+  drained-error and `skip 0x26 nop draw` lines and the changed job
+  counts.  Afterwards restore the ramdisk first 64 MiB to verified
+  `10ADA8F9...` (`--dylib work/a10-ramdisk-before-probe109-64m.bin`)
+  and boot probe122 `E4723CB7...`.
