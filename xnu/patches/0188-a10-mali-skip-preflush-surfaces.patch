@@ -1,0 +1,58 @@
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index e36e0ff..448d247 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -176,6 +176,8 @@ static bool g_ready;
+ static IOLock *g_lock;
+ static SInt64 g_bo_bytes;
+ static SInt32 g_bo_count;
++/* probe136: absolute ticks spent in dcache flushes, per queue window. */
++static uint64_t g_q_flush_abs;
+ 
+ static inline uint32_t
+ rd(vm_offset_t b, uint32_t o)
+@@ -867,7 +869,9 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT), g_shader);
+ 	wr(g_gpu, JS(js, JS_AFFINITY_NEXT) + 4, 0);
+ 	wr(g_gpu, JS(js, JS_CONFIG_NEXT), JS_CONFIG_VAL | (uint32_t)as);
+-	mali_flush_bos(bos, nbo, true);        /* immediately before JS_COMMAND_NEXT */
++	uint64_t ft0 = mach_absolute_time();
++	mali_flush_bos(bos, nbo, false);       /* surfaces are clean via unlock/swap */
++	g_q_flush_abs += mach_absolute_time() - ft0;
+ 	wr(g_gpu, JS(js, JS_COMMAND_NEXT), 1); /* JS_COMMAND_NEXT */
+ 	vm->inJob = true;
+ 
+@@ -900,7 +904,9 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
+ 	if ((raw & done) && !(raw & err) && !mmu) {
+ 		wr(g_gpu, JOB_INT_CLEAR, done);
+ 		/* Only fragment jobs render into surfaces the CPU reads. */
++		uint64_t ft1 = mach_absolute_time();
+ 		mali_flush_bos(bos, nbo, (req & 1) != 0);
++		g_q_flush_abs += mach_absolute_time() - ft1;
+ 		if (status_out) {
+ 			*status_out = 1;
+ 		}
+@@ -1018,17 +1024,22 @@ mali_queue_worker(__unused void *arg, __unused int wres)
+ 		}
+ 		absolutetime_to_nanoseconds(now - g_q_t0, &ns);
+ 		if (ns >= 2000000000ull) {
++			uint64_t flush_ns = 0;
++			absolutetime_to_nanoseconds(g_q_flush_abs, &flush_ns);
+ 			IOLog("SWEET MALI: queue %llu ms: %u jobs (%u fragment, "
+ 			    "%u failed), GPU busy %llu ms (max job %llu ms), "
++			    "cache flush %llu ms, "
+ 			    "%u jobs and %u faults since boot, surface bos %llu, "
+ 			    "flush calls %llu\n",
+ 			    ns / 1000000, g_q_n, g_q_frag, g_q_failed,
+-			    g_q_busy_us / 1000, g_q_max_us / 1000, g_jobs,
++			    g_q_busy_us / 1000, g_q_max_us / 1000,
++			    flush_ns / 1000000, g_jobs,
+ 			    g_faults, (unsigned long long)g_flush_surface_bos,
+ 			    (unsigned long long)g_flush_calls);
+ 			g_q_t0 = 0;
+ 			g_q_n = g_q_frag = g_q_failed = 0;
+ 			g_q_busy_us = g_q_max_us = 0;
++			g_q_flush_abs = 0;
+ 		}
+ 	}
+ }

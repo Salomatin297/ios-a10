@@ -354,6 +354,16 @@ jobs:
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'sweet_fb_gather_raw' present '0185 raw row gather'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'SWEET FB: gather raw id %u' present '0185 raw gather diag'
           need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'phys 0x%llx' present '0185 bench physical address'
+          # 0186: probe134 logs every create/lookup/lock/unlock of the
+          # 180x180 home-screen icon surfaces to find their producer.
+          need dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp 'sweet_surface_probe134' present '0186 icon surface tracking'
+          # 0187: display off must not fade fPixels; it is CA's default
+          # framebuffer surface, and a black base frame never repaints.
+          need dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'do not fade the panel pixels' present '0187 display off keeps the frame'
+          # 0188: the unlock/swap paths already clean surfaces, so the
+          # pre-submit job flush skips them; log the remaining flush cost.
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'surfaces are clean via unlock/swap' present '0188 pre-submit surface flush skipped'
+          need dxb/xnu/iokit/Kernel/arm/SweetMali.cpp 'cache flush %llu ms' present '0188 flush time counter'
           if [ "$fail" -ne 0 ]; then
             echo "::error::A10 port patches did not apply cleanly"
             exit 1
