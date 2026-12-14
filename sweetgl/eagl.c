@@ -2652,6 +2652,124 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 	return e == GL_NO_ERROR;
 }
 
+/*
+ * probe135: every home-screen icon is a 180x180 format-0 surface that CA
+ * creates in backboardd, clears, imports and samples, but never gives any
+ * content (probe134: CPU and GPU reads are all zero 1.5 s and 6 s after
+ * import, no producer, no port handoff).  Until the icon image path is
+ * fixed, paint a visible per-surface placeholder into the blank surface
+ * before the EGLImage import.  IOSurfaceLock/Unlock is what flushes the
+ * CPU writes to the GPU (the same dc civac loop CA's own unlock uses), so
+ * do not fill without it.  A surface someone else already filled is left
+ * alone; the scan fails at the first non-zero pixel.
+ */
+static bool
+icon_placeholder_fill(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint32_t fourcc)
+{
+	static uint32_t filled[64];
+	static unsigned nfilled;
+	/* final RGB order; written to the surface as A,B,G,R */
+	static const uint8_t colors[8][3] = {
+		{ 0x2f, 0x7c, 0xf6 },   /* blue */
+		{ 0x34, 0xc7, 0x59 },   /* green */
+		{ 0xff, 0x3b, 0x30 },   /* red */
+		{ 0xff, 0x95, 0x00 },   /* orange */
+		{ 0xaf, 0x52, 0xde },   /* purple */
+		{ 0x30, 0xb0, 0xc7 },   /* teal */
+		{ 0xff, 0x2d, 0x55 },   /* pink */
+		{ 0xff, 0xcc, 0x00 },   /* yellow */
+	};
+	if (w != 180 || h != 180 || fourcc != 0 || pitch < w * 4) {
+		return false;
+	}
+	uint32_t id = IOSurfaceGetID(s);
+	for (unsigned i = 0; i < nfilled; i++) {
+		if (filled[i] == id) {
+			return false;
+		}
+	}
+	uint8_t *base = IOSurfaceGetBaseAddress(s);
+	if (base == NULL) {
+		return false;
+	}
+	const uint32_t *words = (const uint32_t *)base;
+	size_t pixels = w * h, px;
+	for (px = 0; px < pixels; px++) {
+		if (words[px] != 0) {
+			break;
+		}
+	}
+	if (px < pixels) {
+		return false;
+	}
+	if (IOSurfaceLock(s, 0, NULL) != 0) {
+		sweet_drm_log("sweetgl: probe135 cannot lock blank icon surf %u", id);
+		return false;
+	}
+	/* recheck for content after taking the lock */
+	for (px = 0; px < pixels; px++) {
+		if (words[px] != 0) {
+			break;
+		}
+	}
+	if (px < pixels) {
+		IOSurfaceUnlock(s, 0, NULL);
+		return false;
+	}
+	const uint8_t *c = colors[id & 7];
+	/* final RGB components; the surface bytes are A,B,G,R */
+	unsigned cr = c[0], cg = c[1], cb = c[2];
+	size_t margin = 6, radius = 30;
+	size_t ring_in = 36, ring_out = 44;
+	for (size_t y = 0; y < h; y++) {
+		uint8_t *row = base + y * pitch;
+		/* lighter towards the top, full colour at the bottom */
+		unsigned mixw = (unsigned)(h - 1 - y) * 128 / (h - 1);
+		unsigned dim = 168 + (unsigned)y * 87 / (h - 1);
+		unsigned gr = cr * dim / 255, gg = cg * dim / 255, gb = cb * dim / 255;
+		gr += (255 - gr) * mixw / 255;
+		gg += (255 - gg) * mixw / 255;
+		gb += (255 - gb) * mixw / 255;
+		for (size_t x = 0; x < w; x++) {
+			uint8_t *p = row + x * 4;
+			int dx = 0, dy = 0;
+			if (x < margin + radius) {
+				dx = (int)(margin + radius - x);
+			} else if (x > w - 1 - margin - radius) {
+				dx = (int)(x - (w - 1 - margin - radius));
+			}
+			if (y < margin + radius) {
+				dy = (int)(margin + radius - y);
+			} else if (y > h - 1 - margin - radius) {
+				dy = (int)(y - (h - 1 - margin - radius));
+			}
+			if (x < margin || x >= w - margin || y < margin || y >= h - margin ||
+			    dx * dx + dy * dy > (int)(radius * radius)) {
+				p[0] = p[1] = p[2] = p[3] = 0;
+				continue;
+			}
+			unsigned r = gr, g = gg, b = gb;
+			/* white ring so the placeholder is unmistakable */
+			int rx = (int)x - (int)(w / 2), ry = (int)y - (int)(h / 2);
+			unsigned d2 = (unsigned)(rx * rx + ry * ry);
+			if (d2 >= ring_in * ring_in && d2 <= ring_out * ring_out) {
+				r = g = b = 250;
+			}
+			p[0] = 255;             /* A */
+			p[1] = (uint8_t)b;      /* B */
+			p[2] = (uint8_t)g;      /* G */
+			p[3] = (uint8_t)r;      /* R */
+		}
+	}
+	IOSurfaceUnlock(s, 0, NULL);
+	if (nfilled < 64) {
+		filled[nfilled++] = id;
+	}
+	sweet_drm_log("sweetgl: probe135 filled blank icon surf %u %zux%zu pitch %zu color %u",
+	    id, w, h, pitch, id & 7);
+	return true;
+}
+
 /* The surface's pages as the storage of the texture bound to target. */
 static bool
 bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t plane, const char *why)
@@ -2676,6 +2794,10 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		format = GL_RGBA;
 		type = GL_UNSIGNED_BYTE;
 		img.format = gl_format(format, type, &img.internalformat);
+	}
+	/* probe135: the blank 180x180 home-screen icons get a visible fallback */
+	if (argb) {
+		icon_placeholder_fill(s, w, h, pitch, fourcc);
 	}
 	set_swizzle(target, argb);
 	/*
