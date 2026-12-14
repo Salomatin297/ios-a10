@@ -43,9 +43,11 @@ class SweetglProbe135Tests(unittest.TestCase):
         self.assertLess(write, unlock)
         self.assertIn("recheck", body.lower())
 
-    def test_pixels_use_the_surface_byte_order(self):
+    def test_pixels_use_the_sampled_byte_order(self):
         body = function_body("icon_placeholder_fill")
-        self.assertIn("if (argb) {", body)
+        self.assertIn("argb ? BYTE_ABGR : gl_format_in == GL_BGRA_EXT ? BYTE_BGRA : BYTE_RGBA", body)
+        self.assertIn("if (order == BYTE_ABGR) {", body)
+        self.assertIn("} else if (order == BYTE_BGRA) {", body)
         self.assertIn("p[0] = 255;     /* A */", body)
         self.assertIn("p[1] = (uint8_t)b;", body)
         self.assertIn("p[2] = (uint8_t)g;", body)
@@ -53,6 +55,8 @@ class SweetglProbe135Tests(unittest.TestCase):
         self.assertIn("p[0] = (uint8_t)b;", body)
         self.assertIn("p[1] = (uint8_t)g;", body)
         self.assertIn("p[2] = (uint8_t)r;", body)
+        self.assertIn("p[0] = (uint8_t)r;", body)
+        self.assertIn("p[2] = (uint8_t)b;", body)
         self.assertIn("p[3] = 255;     /* A */", body)
 
     def test_colours_differ_per_surface(self):

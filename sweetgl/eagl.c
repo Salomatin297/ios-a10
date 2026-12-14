@@ -2724,7 +2724,13 @@ icon_placeholder_fill(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint32_t
 		return false;
 	}
 	const uint8_t *c = colors[id & 7];
-	/* final RGB components; the surface bytes are B,G,R,A or A,B,G,R */
+	/*
+	 * The byte order is the one CA's shader samples: GL_RGBA is R,G,B,A,
+	 * GL_BGRA_EXT is B,G,R,A and the unlabelled format-0 images are
+	 * A,B,G,R in memory.  CA passes GL_RGBA for the icon surfaces.
+	 */
+	enum { BYTE_RGBA, BYTE_BGRA, BYTE_ABGR } order =
+	    argb ? BYTE_ABGR : gl_format_in == GL_BGRA_EXT ? BYTE_BGRA : BYTE_RGBA;
 	unsigned cr = c[0], cg = c[1], cb = c[2];
 	size_t margin = 6, radius = 30;
 	size_t ring_in = 36, ring_out = 44;
@@ -2762,15 +2768,20 @@ icon_placeholder_fill(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint32_t
 			if (d2 >= ring_in * ring_in && d2 <= ring_out * ring_out) {
 				r = g = b = 250;
 			}
-			if (argb) {
+			if (order == BYTE_ABGR) {
 				p[0] = 255;     /* A */
 				p[1] = (uint8_t)b;
 				p[2] = (uint8_t)g;
 				p[3] = (uint8_t)r;
-			} else {
+			} else if (order == BYTE_BGRA) {
 				p[0] = (uint8_t)b;
 				p[1] = (uint8_t)g;
 				p[2] = (uint8_t)r;
+				p[3] = 255;     /* A */
+			} else {
+				p[0] = (uint8_t)r;
+				p[1] = (uint8_t)g;
+				p[2] = (uint8_t)b;
 				p[3] = 255;     /* A */
 			}
 		}
