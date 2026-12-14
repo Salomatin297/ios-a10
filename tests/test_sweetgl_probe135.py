@@ -1,4 +1,4 @@
-"""Contract tests for the probe135 blank-icon placeholder fill."""
+"""Contract tests for the probe135 icon fill and the probe136 flush."""
 
 from pathlib import Path
 import unittest
@@ -18,9 +18,9 @@ def function_body(name):
 
 
 class SweetglProbe135Tests(unittest.TestCase):
-    def test_diag_marker_is_probe135(self):
-        self.assertIn("diag-probe135-20261214", SWEETGL)
-        self.assertNotIn("diag-probe134-20261213", SWEETGL)
+    def test_diag_marker_is_probe136(self):
+        self.assertIn("diag-probe136-20261214", SWEETGL)
+        self.assertNotIn("diag-probe135-20261214", SWEETGL)
 
     def test_only_the_blank_icon_geometry_is_filled(self):
         body = function_body("icon_placeholder_fill")
@@ -63,6 +63,12 @@ class SweetglProbe135Tests(unittest.TestCase):
         body = function_body("icon_placeholder_fill")
         self.assertIn("colors[id & 7]", body)
         self.assertIn("filled[nfilled++] = id", body)
+
+    def test_flush_submits_without_waiting_for_the_gpu(self):
+        body = function_body("sgl_Flush")
+        self.assertIn("glFlush();", body)
+        self.assertNotIn("glFinish();", body)
+        self.assertIn("flush avg", EAGL)
 
     def test_fill_runs_before_the_egl_image_import(self):
         bind = function_body("bind_surface")

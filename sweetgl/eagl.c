@@ -2276,13 +2276,14 @@ sgl_TexImage2D(void *rctx, GLenum target, GLint level, GLint internalformat, GLs
 }
 
 /*
- * ponytail: flush = finish. CA hands rendered IOSurfaces to the display
- * (IOMFB swap, copied by the kernel at once) without waiting for the GPU;
- * per-surface fences in the swap path would let the GPU run ahead.
+ * probe136: flush is glFlush, not glFinish.  The panel copy already waits
+ * for exactly the jobs queued before the swap (SweetFramebuffer captures
+ * fPendingSeq at swap time and calls sweet_mali_wait_seq), so a full GPU
+ * round trip here only blocked CA's render thread for 100+ ms per frame.
  */
 /*
- * Frame timing, logged every 10 s: flushes, time blocked in glFinish (GPU
- * still busy) and the CPU time between one flush's return and the next.
+ * Frame timing, logged every 10 s: flushes, time in glFlush and the CPU
+ * time between one flush's return and the next.
  */
 static void
 flush_stats(uint64_t t0, uint64_t t1)
@@ -2304,7 +2305,7 @@ flush_stats(uint64_t t0, uint64_t t1)
 	}
 	uint64_t span = (t1 - window) * tb.numer / tb.denom;
 	if (span >= 10000000000ull) {
-		sweet_drm_log("sweetgl: %.1f flushes/s, finish avg %llu us max %llu us, between %llu us",
+		sweet_drm_log("sweetgl: %.1f flushes/s, flush avg %llu us max %llu us, between %llu us",
 		    n * 1e9 / span, wait * tb.numer / tb.denom / 1000 / n, wait_max * tb.numer / tb.denom / 1000,
 		    cpu * tb.numer / tb.denom / 1000 / n);
 		window = t1;
@@ -2317,7 +2318,7 @@ sgl_Flush(void *rctx)
 {
 	SGL_CUR(rctx);
 	uint64_t t0 = mach_absolute_time();
-	glFinish();
+	glFlush();
 	flush_stats(t0, mach_absolute_time());
 }
 
