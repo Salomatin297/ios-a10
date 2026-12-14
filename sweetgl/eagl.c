@@ -2662,13 +2662,20 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
  * CPU writes to the GPU (the same dc civac loop CA's own unlock uses), so
  * do not fill without it.  A surface someone else already filled is left
  * alone; the scan fails at the first non-zero pixel.
+ *
+ * probe135 first boot: CA passes a GL format for these surfaces, so the
+ * old argb-only gate never fired.  Gate on the geometry and write the
+ * byte order the texture actually uses (BGRA when CA names a format,
+ * A,B,G,R for CA's format-less images).  The first boot is also why the
+ * incoming format is logged once per filled surface.
  */
 static bool
-icon_placeholder_fill(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint32_t fourcc)
+icon_placeholder_fill(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint32_t fourcc,
+    bool argb, GLenum gl_format_in, GLenum gl_type_in)
 {
 	static uint32_t filled[64];
 	static unsigned nfilled;
-	/* final RGB order; written to the surface as A,B,G,R */
+	/* final RGB order; written B,G,R,A or A,B,G,R below */
 	static const uint8_t colors[8][3] = {
 		{ 0x2f, 0x7c, 0xf6 },   /* blue */
 		{ 0x34, 0xc7, 0x59 },   /* green */
@@ -2717,7 +2724,7 @@ icon_placeholder_fill(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint32_t
 		return false;
 	}
 	const uint8_t *c = colors[id & 7];
-	/* final RGB components; the surface bytes are A,B,G,R */
+	/* final RGB components; the surface bytes are B,G,R,A or A,B,G,R */
 	unsigned cr = c[0], cg = c[1], cb = c[2];
 	size_t margin = 6, radius = 30;
 	size_t ring_in = 36, ring_out = 44;
@@ -2755,18 +2762,25 @@ icon_placeholder_fill(IOSurfaceRef s, size_t w, size_t h, size_t pitch, uint32_t
 			if (d2 >= ring_in * ring_in && d2 <= ring_out * ring_out) {
 				r = g = b = 250;
 			}
-			p[0] = 255;             /* A */
-			p[1] = (uint8_t)b;      /* B */
-			p[2] = (uint8_t)g;      /* G */
-			p[3] = (uint8_t)r;      /* R */
+			if (argb) {
+				p[0] = 255;     /* A */
+				p[1] = (uint8_t)b;
+				p[2] = (uint8_t)g;
+				p[3] = (uint8_t)r;
+			} else {
+				p[0] = (uint8_t)b;
+				p[1] = (uint8_t)g;
+				p[2] = (uint8_t)r;
+				p[3] = 255;     /* A */
+			}
 		}
 	}
 	IOSurfaceUnlock(s, 0, NULL);
 	if (nfilled < 64) {
 		filled[nfilled++] = id;
 	}
-	sweet_drm_log("sweetgl: probe135 filled blank icon surf %u %zux%zu pitch %zu color %u",
-	    id, w, h, pitch, id & 7);
+	sweet_drm_log("sweetgl: probe135 filled blank icon surf %u %zux%zu pitch %zu gl %#x/%#x argb %d color %u",
+	    id, w, h, pitch, gl_format_in, gl_type_in, argb, id & 7);
 	return true;
 }
 
@@ -2790,15 +2804,14 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 	 * fc fc 79 00) and sampled as RGBA by its shaders.
 	 */
 	bool argb = format == 0 && fourcc == 0 && !multi && IOSurfaceGetBytesPerElement(s) == 4;
+	GLenum in_format = format, in_type = type;
 	if (argb) {
 		format = GL_RGBA;
 		type = GL_UNSIGNED_BYTE;
 		img.format = gl_format(format, type, &img.internalformat);
 	}
 	/* probe135: the blank 180x180 home-screen icons get a visible fallback */
-	if (argb) {
-		icon_placeholder_fill(s, w, h, pitch, fourcc);
-	}
+	icon_placeholder_fill(s, w, h, pitch, fourcc, argb, in_format, in_type);
 	set_swizzle(target, argb);
 	/*
 	 * probe132: the old gate copied every surface whose pitch was not a

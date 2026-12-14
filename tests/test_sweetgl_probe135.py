@@ -43,12 +43,17 @@ class SweetglProbe135Tests(unittest.TestCase):
         self.assertLess(write, unlock)
         self.assertIn("recheck", body.lower())
 
-    def test_pixels_use_the_surface_abgr_order(self):
+    def test_pixels_use_the_surface_byte_order(self):
         body = function_body("icon_placeholder_fill")
-        self.assertIn("p[0] = 255;             /* A */", body)
-        self.assertIn("p[1] = (uint8_t)b;      /* B */", body)
-        self.assertIn("p[2] = (uint8_t)g;      /* G */", body)
-        self.assertIn("p[3] = (uint8_t)r;      /* R */", body)
+        self.assertIn("if (argb) {", body)
+        self.assertIn("p[0] = 255;     /* A */", body)
+        self.assertIn("p[1] = (uint8_t)b;", body)
+        self.assertIn("p[2] = (uint8_t)g;", body)
+        self.assertIn("p[3] = (uint8_t)r;", body)
+        self.assertIn("p[0] = (uint8_t)b;", body)
+        self.assertIn("p[1] = (uint8_t)g;", body)
+        self.assertIn("p[2] = (uint8_t)r;", body)
+        self.assertIn("p[3] = 255;     /* A */", body)
 
     def test_colours_differ_per_surface(self):
         body = function_body("icon_placeholder_fill")
@@ -57,9 +62,11 @@ class SweetglProbe135Tests(unittest.TestCase):
 
     def test_fill_runs_before_the_egl_image_import(self):
         bind = function_body("bind_surface")
-        fill = bind.index("icon_placeholder_fill(s, w, h, pitch, fourcc)")
+        self.assertIn("GLenum in_format = format, in_type = type;", bind)
+        fill = bind.index("icon_placeholder_fill(s, w, h, pitch, fourcc, argb, in_format, in_type)")
         import_at = bind.index("sweet_drm_import_iosurface(")
         self.assertLess(fill, import_at)
+        self.assertNotIn("if (argb) {\n\t\ticon_placeholder_fill", bind)
 
 
 if __name__ == "__main__":
