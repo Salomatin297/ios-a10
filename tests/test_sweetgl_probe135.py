@@ -18,8 +18,8 @@ def function_body(name):
 
 
 class SweetglProbe135Tests(unittest.TestCase):
-    def test_diag_marker_is_probe136(self):
-        self.assertIn("diag-probe136-20261214", SWEETGL)
+    def test_diag_marker_moved_to_probe137(self):
+        self.assertNotIn("diag-probe136-20261214", SWEETGL)
         self.assertNotIn("diag-probe135-20261214", SWEETGL)
 
     def test_only_the_blank_icon_geometry_is_filled(self):

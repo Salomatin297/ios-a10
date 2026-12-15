@@ -1935,6 +1935,24 @@ skip_untextured_prog7(GLenum mode, GLsizei count, GLenum itype, const void *indi
 	    bb[2] >= (GLfloat)(vp[0] + vp[2]) - eps &&
 	    bb[3] >= (GLfloat)(vp[1] + vp[3]) - eps;
 	if (!full) {
+		/*
+		 * probe137: with the scissor test off, a known bbox larger
+		 * than CA's 150x150 icon mask cannot be one of those masked
+		 * draws; skip it instead of running another large pass.
+		 */
+		if (!scissor_on && bbox_known &&
+		    (bb[2] - bb[0] > 160.0f || bb[3] - bb[1] > 160.0f)) {
+			static unsigned skipped_large;
+			if (skipped_large < 8) {
+				skipped_large++;
+				sweet_drm_log("sweetgl: skip prog 7 untextured large draw %u "
+				    "bbox %.1f,%.1f %.1fx%.1f scissor %d %d,%d %dx%d vp %d,%d %dx%d",
+				    draw_ring_n - 1, bb[0], bb[1], bb[2] - bb[0],
+				    bb[3] - bb[1], scissor_on, sc[0], sc[1], sc[2], sc[3],
+				    vp[0], vp[1], vp[2], vp[3]);
+			}
+			return true;
+		}
 		static unsigned kept;
 		if (kept < 8) {
 			kept++;
