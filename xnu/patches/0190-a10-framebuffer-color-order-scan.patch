@@ -1,0 +1,206 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6dfb9dd..af7ff94 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -548,6 +548,128 @@ static uint32_t sweet_fb_fit_logged;
+ static uint32_t sweet_fb_geom_logged;
+ static uint32_t sweet_fb_flush_logged;
+ static uint32_t sweet_fb_panel_dumped;
++/* probe137: bounded milestone scans verifying composed pixel channel order. */
++#define SWEET_FB_COLOR_SCANS 12
++static uint32_t sweet_fb_color_scans;
++
++struct sweet_fb_color_result {
++	uint32_t bgr_hits;
++	uint32_t rgb_hits;
++	uint32_t bgr_word;
++	uint32_t bgr_x;
++	uint32_t bgr_y;
++	int bgr_pal;
++	uint32_t bgr_dist;
++	uint32_t rgb_word;
++	uint32_t rgb_x;
++	uint32_t rgb_y;
++	int rgb_pal;
++	uint32_t rgb_dist;
++};
++
++static inline uint32_t
++sweet_fb_absdiff(int a, int b)
++{
++	int d = a - b;
++	return (uint32_t)(d < 0 ? -d : d);
++}
++
++/*
++ * probe137: check which channel order composed pixels really have.  The
++ * eight icon placeholder centre colours are known from sweetgl's fill.
++ * The panel is a8r8g8b8 little-endian (bytes B,G,R,A), and the display
++ * surface is 'BGRA' fmt 105 (also bytes B,G,R,A); decoding a pixel as
++ * B,G,R,A and matching the palette means the panel will show the right
++ * colours, while matches under R,G,B,A decoding mean red and blue are
++ * swapped in the composed frame.  Sample every fourth pixel and cap the
++ * caller to 12 milestone scans so the cost stays negligible.
++ */
++static void
++sweet_fb_color_scan(const uint8_t *base, uint32_t w, uint32_t h,
++    uint32_t bytesPerRow, struct sweet_fb_color_result *out)
++{
++	static const uint8_t pal[8][3] = {
++		{ 0x5b, 0x8b, 0xd7 },   /* blue */
++		{ 0x5f, 0xba, 0x75 },   /* green */
++		{ 0xdd, 0x63, 0x5c },   /* red */
++		{ 0xdd, 0x9b, 0x3f },   /* orange */
++		{ 0xab, 0x71, 0xc8 },   /* purple */
++		{ 0x5c, 0xac, 0xba },   /* teal */
++		{ 0xdd, 0x5a, 0x73 },   /* pink */
++		{ 0xdd, 0xbd, 0x3f },   /* yellow */
++	};
++
++	memset(out, 0, sizeof(*out));
++	out->bgr_pal = -1;
++	out->rgb_pal = -1;
++	out->bgr_dist = 0xffffffffu;
++	out->rgb_dist = 0xffffffffu;
++	if (base == NULL || bytesPerRow < w * 4) {
++		return;
++	}
++	for (uint32_t y = 0; y < h; y += 4) {
++		const uint8_t *row = base + (uint64_t)y * bytesPerRow;
++		for (uint32_t x = 0; x < w; x += 4) {
++			const uint8_t *p = row + (uint64_t)x * 4;
++			uint32_t v = 0, bgr_best = 0xffffffffu, rgb_best = 0xffffffffu;
++			int bgr_k = -1, rgb_k = -1;
++			if (p[3] < 0x80) {
++				continue;
++			}
++			memcpy(&v, p, 4);
++			for (int k = 0; k < 8; k++) {
++				uint32_t d, d0, d1, d2;
++				/* panel order: memory bytes B,G,R */
++				d0 = sweet_fb_absdiff(p[2], pal[k][0]);
++				d1 = sweet_fb_absdiff(p[1], pal[k][1]);
++				d2 = sweet_fb_absdiff(p[0], pal[k][2]);
++				d = d0 > d1 ? d0 : d1;
++				if (d2 > d) {
++					d = d2;
++				}
++				if (d < bgr_best) {
++					bgr_best = d;
++					bgr_k = k;
++				}
++				/* RGBA order: memory bytes R,G,B */
++				d0 = sweet_fb_absdiff(p[0], pal[k][0]);
++				d1 = sweet_fb_absdiff(p[1], pal[k][1]);
++				d2 = sweet_fb_absdiff(p[2], pal[k][2]);
++				d = d0 > d1 ? d0 : d1;
++				if (d2 > d) {
++					d = d2;
++				}
++				if (d < rgb_best) {
++					rgb_best = d;
++					rgb_k = k;
++				}
++			}
++			if (bgr_best <= 12) {
++				out->bgr_hits++;
++				if (bgr_best < out->bgr_dist) {
++					out->bgr_dist = bgr_best;
++					out->bgr_word = v;
++					out->bgr_x = x;
++					out->bgr_y = y;
++					out->bgr_pal = bgr_k;
++				}
++			}
++			if (rgb_best <= 12) {
++				out->rgb_hits++;
++				if (rgb_best < out->rgb_dist) {
++					out->rgb_dist = rgb_best;
++					out->rgb_word = v;
++					out->rgb_x = x;
++					out->rgb_y = y;
++					out->rgb_pal = rgb_k;
++				}
++			}
++		}
++	}
++}
++
++
++/* Copy each enabled layer's surface into the panel memory (no scaling). */
+ 
+ #define SFD_COLS 64
+ #define SFD_ROWS 96
+@@ -671,6 +793,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 	uint32_t mask = get32(rec, 0x104);
+ 	uint64_t seq = fPresentSeq;
+ 	uint64_t t_phase;
++	uint32_t color_present = (uint32_t)sweet_fb_present_count + 1;
++	bool color_scan_surf = false;
++	struct sweet_fb_color_result color_surf;
++	uint32_t color_surf_id = 0, color_surf_w = 0, color_surf_h = 0;
++
++	memset(&color_surf, 0, sizeof(color_surf));
++	color_surf.bgr_pal = color_surf.rgb_pal = -1;
++	color_surf.bgr_dist = color_surf.rgb_dist = 0xffffffffu;
+ 
+ 	/*
+ 	 * Wait for the GPU jobs that produced this record, and only those.
+@@ -1035,6 +1165,19 @@ AppleCLCD::present(const uint8_t *rec)
+ 					    *(volatile uint32_t *)fPixels);
+ 				}
+ 				sweet_fb_fit_copies++;
++				if (!color_scan_surf &&
++				    sweet_fb_color_scans < SWEET_FB_COLOR_SCANS &&
++				    (color_present == 1 || (color_present % 8) == 0) &&
++				    sw == (int32_t)s->width && sh == (int32_t)s->height) {
++					color_scan_surf = true;
++					color_surf_id = id;
++					color_surf_w = (uint32_t)sw;
++					color_surf_h = (uint32_t)sh;
++					sweet_fb_color_scan(
++					    (const uint8_t *)(src + s->offset),
++					    (uint32_t)sw, (uint32_t)sh,
++					    s->bytesPerRow, &color_surf);
++				}
+ 			} else {
+ 				if (sweet_fb_fit_logged < 8) {
+ 					sweet_fb_fit_logged++;
+@@ -1111,6 +1254,37 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	if (color_scan_surf) {
++		struct sweet_fb_color_result color_panel;
++		uint32_t scan = sweet_fb_color_scans + 1;
++		uint32_t fc = sweet_fb_fit_copies;
++
++		sweet_fb_color_scans = scan;
++		if (fPixels != 0) {
++			sweet_fb_color_scan((const uint8_t *)fPixels, fWidth,
++			    fHeight, fRowBytes, &color_panel);
++		} else {
++			memset(&color_panel, 0, sizeof(color_panel));
++			color_panel.bgr_pal = color_panel.rgb_pal = -1;
++			color_panel.bgr_dist = color_panel.rgb_dist = 0xffffffffu;
++		}
++		IOLog("SWEET FB: color scan %u fc %u surf %u %ux%u bgr %u rgb %u "
++		    "first bgr %08x %u,%u k%d d%u first rgb %08x %u,%u k%d d%u\n",
++		    scan, fc, color_surf_id, color_surf_w, color_surf_h,
++		    color_surf.bgr_hits, color_surf.rgb_hits,
++		    color_surf.bgr_word, color_surf.bgr_x, color_surf.bgr_y,
++		    color_surf.bgr_pal, color_surf.bgr_dist,
++		    color_surf.rgb_word, color_surf.rgb_x, color_surf.rgb_y,
++		    color_surf.rgb_pal, color_surf.rgb_dist);
++		IOLog("SWEET FB: color scan %u fc %u panel %ux%u bgr %u rgb %u "
++		    "first bgr %08x %u,%u k%d d%u first rgb %08x %u,%u k%d d%u\n",
++		    scan, fc, fWidth, fHeight,
++		    color_panel.bgr_hits, color_panel.rgb_hits,
++		    color_panel.bgr_word, color_panel.bgr_x, color_panel.bgr_y,
++		    color_panel.bgr_pal, color_panel.bgr_dist,
++		    color_panel.rgb_word, color_panel.rgb_x, color_panel.rgb_y,
++		    color_panel.rgb_pal, color_panel.rgb_dist);
++	}
+ 	t_phase = mach_absolute_time();
+ 	/*
+ 	 * One-shot dump of the panel itself (0xEC000000): after the wait,

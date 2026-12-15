@@ -1,0 +1,42 @@
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 448d247..fa22da7 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -903,9 +903,13 @@ gpu_run(SweetMaliVM *vm, uint64_t jc, uint32_t req, uint32_t *status_out,
+ 	g_jobs++;
+ 	if ((raw & done) && !(raw & err) && !mmu) {
+ 		wr(g_gpu, JOB_INT_CLEAR, done);
+-		/* Only fragment jobs render into surfaces the CPU reads. */
++		/*
++		 * probe137: the completion flush can skip surfaces too; the
++		 * unlock path cleans CPU writes and present() flushes the
++		 * presented surface after waiting for this job's sequence.
++		 */
+ 		uint64_t ft1 = mach_absolute_time();
+-		mali_flush_bos(bos, nbo, (req & 1) != 0);
++		mali_flush_bos(bos, nbo, false);
+ 		g_q_flush_abs += mach_absolute_time() - ft1;
+ 		if (status_out) {
+ 			*status_out = 1;
+@@ -1105,8 +1109,9 @@ mali_queue_idle(void)
+ /*
+  * Before AppleCLCD::present() copies a surface into the panel it must know
+  * that no queued job can still write that surface.  The worker runs jobs in
+- * order and calls mali_flush_bos() immediately after completion, so an idle
+- * queue also means the CPU-visible lines are clean and invalidated.
++ * order and calls mali_flush_bos() for non-surface BOs after completion;
++ * present() flushes the presented surface itself after the wait, so an idle
++ * queue means the GPU is done writing, not that the surface cache is clean.
+  */
+ extern "C" void sweet_mali_wait_idle(void);
+ extern "C" void
+@@ -1233,6 +1238,9 @@ mali_flush_bos(SweetMaliBO **bos, uint32_t nbo, bool flush_surfaces)
+ 			 * the CPU later reads; only fragment jobs render into
+ 			 * them.  The completion flush of the 11 MB display
+ 			 * surface was ~74 dc civac passes per second.
++			 * probe137: both flushes pass false; unlock and
++			 * present() own surface coherency, and this gate stays
++			 * for any caller that explicitly needs a surface flush.
+ 			 */
+ 			if (!flush_surfaces) {
+ 				continue;
